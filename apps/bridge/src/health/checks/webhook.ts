@@ -1,6 +1,6 @@
 import type { HealthAction } from '@openadlc/shared';
 import type { Unheard } from '../../unheard.js';
-import type { WebhookStatus } from '../../webhook-setup.js';
+import { deliveredBefore, type WebhookStatus } from '../../webhook-setup.js';
 import { parseRef } from '../../work.js';
 import type { CheckResult, HealthCheck } from '../types.js';
 import { stepHref } from '../words.js';
@@ -77,6 +77,48 @@ function tunnelNext(status: WebhookStatus): string {
 
 function failing(title: string, detail: string, action: HealthAction = STEP, facts: Record<string, unknown> = {}): CheckResult {
   return { ok: false, severity: 'blocking', title, detail, action, facts };
+}
+
+/**
+ * A tunnel this bridge keeps and runs, at the address GitHub has, on an app
+ * that has delivered before, with nothing delivered to it yet: a warning that
+ * names the new address, or null when that is not the state.
+ *
+ * `ok: null` here kept the card from before the raise — "a tunnel that has
+ * stopped", the old address, "tries again at" — for as long as GitHub had
+ * nothing to send: `nextRow` keeps a failing row on no answer. A quick tunnel
+ * raised after a 429 left that card on the board for 22 hours. "Has delivered
+ * before" is the bridge's own last delivery, never GitHub's list, which is
+ * empty after three quiet days (docs/adr/0107).
+ *
+ * An address failing its probes is left to `ok: null`: the watch does not
+ * replace one that never answered, and this is not the card to say so.
+ *
+ * "New" is the last delivery being older than this cloudflared: every raise,
+ * the watch's, a person's or `resume()` at start, is a new quick tunnel at a
+ * new address. Without it a tunnel that had delivered for days, on a
+ * repository quiet for more than three, was told GitHub had never delivered
+ * to it, on every run until the next delivery.
+ */
+function newAddress(status: WebhookStatus, lastHeard: string | null): CheckResult | null {
+  const { watch, tunnel, revived } = status;
+  if (!lastHeard || !status.configured || !watch.keeps || !tunnel.running || tunnel.url !== status.publicUrl) return null;
+  if (!deliveredBefore(lastHeard, tunnel.since)) return null;
+  if (watch.failingSince) return null;
+  const raised = revived?.to === status.publicUrl && !revived.error ? `OpenADLC raised this tunnel at ${utc(revived.at)} and pointed the app at it. ` : '';
+  const answers = watch.answered
+    ? `${status.webhookUrl} answers from this machine`
+    : `OpenADLC is still trying ${status.webhookUrl} from this machine`;
+  return {
+    ok: false,
+    severity: 'warning',
+    title: 'GitHub has not delivered to the new address yet',
+    detail:
+      `${raised}${answers}, and OpenADLC waits for GitHub’s first delivery there, which the next comment, review or push in the repository sends. ` +
+      'Nothing needs doing; this clears when it arrives.',
+    action: STEP,
+    facts: {},
+  };
 }
 
 /**
@@ -231,6 +273,8 @@ export function webhookCheck(reader: WebhookReader): HealthCheck {
 
       if (status.hearing === 'heard' || hears) return [{ ok: true, fixed: 'GitHub is delivering again' }];
       if (status.hearing === 'never') {
+        const fresh = newAddress(status, lastHeard);
+        if (fresh) return [fresh];
         return [{ ok: null, reason: 'nothing has happened on GitHub yet that it would have delivered' }];
       }
       return [{ ok: null, reason: 'GitHub could not be asked what it has delivered' }];

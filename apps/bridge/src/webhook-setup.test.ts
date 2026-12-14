@@ -691,6 +691,58 @@ describe('whether GitHub sends at all', () => {
     expect(status.detail).toMatch(/has not delivered anything yet/);
   });
 
+  it('says when the bridge last took a delivery, and does not call that "nothing yet"', async () => {
+    // GitHub lists three days of deliveries: on a quiet install, or after a
+    // repoint to a new tunnel, its list is empty for an app that delivered for
+    // weeks, and the step asked for an Active switch that was on.
+    configuredHere();
+    HEARD = { at: '2026-09-20T08:00:00.000Z', type: 'issue_comment' };
+
+    const status = await (await subject()).status();
+
+    expect(status.hearing).toBe('never');
+    expect(status.heardBefore).toBe('2026-09-20T08:00:00.000Z');
+    expect(status.detail).not.toMatch(/has not delivered anything yet/);
+    // A fixed address has no start to tell a new one by.
+    expect(status.detail).not.toMatch(/not delivered to this address/);
+    expect(status.detail).toContain('GitHub lists no delivery from the last three days; it last delivered to OpenADLC at 2026-09-20T08:00:00.000Z');
+  });
+
+  it('says nothing was delivered to this address only for a tunnel started after the last delivery', async () => {
+    HEARD = { at: '2026-09-20T08:00:00.000Z', type: 'issue_comment' };
+    const setup = await subject();
+    const status = await setup.configure({ mode: 'tunnel' });
+
+    expect(status.hearing).toBe('never');
+    expect(status.detail).toContain('GitHub has not delivered to this address yet; it last delivered to OpenADLC at 2026-09-20T08:00:00.000Z');
+  });
+
+  it('does not say "not to this address" when the last delivery came through this tunnel', async () => {
+    // A tunnel that delivered for days on a repository quiet for three: GitHub's
+    // list is empty, but its last delivery came here.
+    const setup = await subject();
+    await setup.configure({ mode: 'tunnel' });
+    const later = new Date(Date.now() + 60_000).toISOString();
+    HEARD = { at: later, type: 'issue_comment' };
+
+    const status = await setup.status();
+
+    expect(status.hearing).toBe('never');
+    expect(status.detail).not.toMatch(/not delivered to this address/);
+    expect(status.detail).toContain(`GitHub lists no delivery from the last three days; it last delivered to OpenADLC at ${later}`);
+  });
+
+  it('has no last delivery when the bridge never took one, or could not read it', async () => {
+    configuredHere();
+    expect((await (await subject()).status()).heardBefore).toBeNull();
+
+    const { lastGithubDelivery } = await import('@openadlc/db');
+    vi.mocked(lastGithubDelivery).mockRejectedValueOnce(new Error('database is down'));
+    const status = await (await subject()).status();
+    expect(status.heardBefore).toBeNull();
+    expect(status.detail).toMatch(/has not delivered anything yet/);
+  });
+
   it('says GitHub is not sending once reconcile has found what it never delivered', async () => {
     configuredHere();
     UNHEARD_EVENTS = [unheardEvent({ subject: 'openadlc-testbed#1', happenedAt: minutesAgo(40), foundAt: minutesAgo(30) })];
