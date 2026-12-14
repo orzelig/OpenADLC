@@ -955,6 +955,15 @@ describe('the codex engine', () => {
     expect(args[args.indexOf(projects ?? '') - 1]).toBe('-c');
   });
 
+  it('holds approvals at never beside the untrusted worktree, which codex 0.176 would otherwise ask a person for', async () => {
+    // codex 0.176 took the untrusted worktree's policy, asked for an approval
+    // no one could give, and rejected every command a reviewer ran.
+    const args = await argsOf(new CodexEngine(fakeCodex(dir, []), { contained: true }));
+    expect(args[args.indexOf('approval_policy="never"') - 1]).toBe('-c');
+    expect(args.some((arg) => arg.startsWith('projects=') && arg.includes('trust_level="untrusted"'))).toBe(true);
+    expect(flagValue(args, '--sandbox')).toBe('danger-full-access');
+  });
+
   const codexOnPath = spawnSync('sh', ['-c', 'command -v codex'], { stdio: 'ignore' }).status === 0;
 
   it.skipIf(!codexOnPath)('spawns no MCP server from the worktree, with the real codex', async () => {
@@ -1121,6 +1130,8 @@ describe('a Codex turn that ends on its plan', () => {
     expect(resume).toContain('sandbox_mode="danger-full-access"');
     // A resumed run reads its config again, so the worktree is untrusted there too.
     expect(resume.some((arg) => arg.startsWith('projects=') && arg.includes('trust_level="untrusted"'))).toBe(true);
+    // And its approvals are held at never there too, or codex 0.176 rejects its commands.
+    expect(resume[resume.indexOf('approval_policy="never"') - 1]).toBe('-c');
     expect(events.filter((event) => event.type === 'text').map((event) => (event as { text: string }).text)).toEqual([
       'I’ll run `make setup` and `make ci`, then review the diff.',
       'Posted the review.',
