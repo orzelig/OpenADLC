@@ -985,10 +985,18 @@ happened on GitHub that nothing was delivered for. Its step is
 | GitHub delivers somewhere other than this bridge · The app’s webhook is not set up for this bridge | Set it up again on the step, which writes the address and the secret to both sides |
 | OpenADLC refuses what GitHub delivers | GitHub signs with a secret OpenADLC does not hold (401); set it up again on the step |
 | GitHub is not sending events to OpenADLC | Open the app's settings and turn on **Active** under Webhook |
+| GitHub has not delivered to the new address yet | A warning, not a blocking card: nothing needs doing. OpenADLC raised a new tunnel, the app points at it and it answers (or OpenADLC is still trying it), and GitHub has not sent anything there yet. It clears with GitHub's first delivery, which the next comment, review or push sends |
 
-The last is the one switch no API reaches: an app created before the install had
+**GitHub is not sending events to OpenADLC** is the one switch no API reaches: an app created before the install had
 an address is created with its webhook off, and everything OpenADLC can set is then
-right while GitHub sends nothing. Without `cloudflared` the step says
+right while GitHub sends nothing. The webhook step asks you to tick **Active**
+only for an app that has never delivered to OpenADLC. GitHub keeps three days
+of deliveries, so on a quiet install, or after a new tunnel, its list is empty
+for an app that has delivered for weeks; the step then says GitHub delivered
+before, when it last did, and that the next comment, review or push is its
+first delivery to this address. The same state on the board is the warning
+above, read from the bridge's own last delivery
+(docs/adr/0107-a-new-address-github-has-not-delivered-to-is-a-warning.md). Without `cloudflared` the step says
 `cloudflared is not installed`; on a Mac, `brew install cloudflared`, and on Linux,
 Cloudflare's `cloudflared` package for your distribution. Or give the bridge a
 public address instead.

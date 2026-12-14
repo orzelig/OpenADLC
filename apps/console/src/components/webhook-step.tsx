@@ -40,6 +40,12 @@ export interface WebhookStatus {
   hearing?: 'heard' | 'never' | 'silent' | 'unknown';
   /** What happened that nothing was delivered for, newest find first. */
   unheard?: Unheard[];
+  /**
+   * When the bridge last took a delivery from GitHub, from its own record, or
+   * null when it never has. GitHub lists three days of deliveries, so `never`
+   * is said of an app that delivered for weeks. Absent from an older bridge.
+   */
+  heardBefore?: string | null;
   /** The app's settings page on GitHub, where the webhook's Active switch is. */
   settingsUrl?: string | null;
   /**
@@ -219,6 +225,10 @@ function unheardSentence(entry: Unheard): string {
  * can, and the step is ticked by GitHub's first delivery rather than by
  * anything saved. When reconcile has found something GitHub should have sent,
  * it is said plainly: GitHub is not sending.
+ *
+ * An app that has delivered before is not asked for the switch: its list is
+ * empty after three quiet days, or after a repoint to a new tunnel, and the
+ * step sent a person to tick a box that was already ticked.
  */
 export function WebhookNotHeard({
   status,
@@ -228,6 +238,7 @@ export function WebhookNotHeard({
   error = null,
   onNewAddress,
   onStop,
+  now = Date.now(),
 }: {
   status: WebhookStatus;
   checking: boolean;
@@ -236,8 +247,10 @@ export function WebhookNotHeard({
   error?: string | null;
   onNewAddress?: () => void;
   onStop?: () => void;
+  now?: number;
 }) {
   const newest = status.unheard?.[0];
+  const heardBefore = status.hearing === 'never' && status.heardBefore ? status.heardBefore : null;
   return (
     <div className="max-w-lg space-y-3">
       {status.hearing === 'silent' ? (
@@ -250,32 +263,42 @@ export function WebhookNotHeard({
         <Row tone="plain">
           The address and the secret are on your app, but GitHub could not be asked what it has delivered.
         </Row>
+      ) : heardBefore ? (
+        <Row tone="plain">
+          The address and the secret are on your app. GitHub has delivered to OpenADLC before (last {ago(heardBefore, now)})
+          and has sent nothing to this address yet. The next comment, review or push in the repository is its first
+          delivery here.
+        </Row>
       ) : (
         <Row tone="plain">
           The address and the secret are on your app, and GitHub has not delivered anything yet. An app created before
           OpenADLC had an address has its webhook switched off, and only the app’s settings page can switch it on.
         </Row>
       )}
-      <ol className="list-decimal space-y-1.5 pl-5 text-[13px] leading-relaxed text-body">
-        <li>
-          {status.settingsUrl ? (
-            <a href={status.settingsUrl} target="_blank" rel="noreferrer" className="text-link underline underline-offset-2">
-              Open the app’s settings on GitHub ↗
-            </a>
-          ) : (
-            'Open your app’s settings on GitHub.'
-          )}
-        </li>
-        <li>
-          Under <span className="font-medium">Webhook</span>, tick <span className="font-medium">Active</span>.
-        </li>
-        <li>
-          Press <span className="font-medium">Save changes</span>.
-        </li>
-      </ol>
-      <p className="text-[12px] leading-relaxed text-muted">
-        OpenADLC ticks this step when GitHub’s first delivery arrives — a comment on any issue in the repository sends one.
-      </p>
+      {!heardBefore && (
+        <>
+          <ol className="list-decimal space-y-1.5 pl-5 text-[13px] leading-relaxed text-body">
+            <li>
+              {status.settingsUrl ? (
+                <a href={status.settingsUrl} target="_blank" rel="noreferrer" className="text-link underline underline-offset-2">
+                  Open the app’s settings on GitHub ↗
+                </a>
+              ) : (
+                'Open your app’s settings on GitHub.'
+              )}
+            </li>
+            <li>
+              Under <span className="font-medium">Webhook</span>, tick <span className="font-medium">Active</span>.
+            </li>
+            <li>
+              Press <span className="font-medium">Save changes</span>.
+            </li>
+          </ol>
+          <p className="text-[12px] leading-relaxed text-muted">
+            OpenADLC ticks this step when GitHub’s first delivery arrives — a comment on any issue in the repository sends one.
+          </p>
+        </>
+      )}
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
         <Button variant="ghost" onClick={onCheck} disabled={checking}>
           {checking ? 'asking GitHub…' : 'check again'}

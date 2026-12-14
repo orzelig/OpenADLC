@@ -691,6 +691,32 @@ describe('whether GitHub sends at all', () => {
     expect(status.detail).toMatch(/has not delivered anything yet/);
   });
 
+  it('says when the bridge last took a delivery, and does not call that "nothing yet"', async () => {
+    // GitHub lists three days of deliveries: on a quiet install, or after a
+    // repoint to a new tunnel, its list is empty for an app that delivered for
+    // weeks, and the step asked for an Active switch that was on.
+    configuredHere();
+    HEARD = { at: '2026-09-20T08:00:00.000Z', type: 'issue_comment' };
+
+    const status = await (await subject()).status();
+
+    expect(status.hearing).toBe('never');
+    expect(status.heardBefore).toBe('2026-09-20T08:00:00.000Z');
+    expect(status.detail).not.toMatch(/has not delivered anything yet/);
+    expect(status.detail).toContain('GitHub has not delivered to this address yet; it last delivered to OpenADLC at 2026-09-20T08:00:00.000Z');
+  });
+
+  it('has no last delivery when the bridge never took one, or could not read it', async () => {
+    configuredHere();
+    expect((await (await subject()).status()).heardBefore).toBeNull();
+
+    const { lastGithubDelivery } = await import('@openadlc/db');
+    vi.mocked(lastGithubDelivery).mockRejectedValueOnce(new Error('database is down'));
+    const status = await (await subject()).status();
+    expect(status.heardBefore).toBeNull();
+    expect(status.detail).toMatch(/has not delivered anything yet/);
+  });
+
   it('says GitHub is not sending once reconcile has found what it never delivered', async () => {
     configuredHere();
     UNHEARD_EVENTS = [unheardEvent({ subject: 'openadlc-testbed#1', happenedAt: minutesAgo(40), foundAt: minutesAgo(30) })];

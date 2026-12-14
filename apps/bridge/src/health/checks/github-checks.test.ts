@@ -6,6 +6,7 @@ import type { Unheard } from '../../unheard.js';
 import type { WebhookStatus } from '../../webhook-setup.js';
 import { appChecks, type AppReader } from './app.js';
 import { crewChecks, type RepoRef, type SigningReader } from './crew.js';
+import { nextRow, notificationsDue } from '../state.js';
 import { hostCheck } from './host.js';
 import { webhookCheck } from './webhook.js';
 
@@ -49,6 +50,7 @@ function webhookStatus(partial: Partial<WebhookStatus> = {}): WebhookStatus {
     configured: true,
     hearing: 'never',
     unheard: [],
+    heardBefore: null,
     settingsUrl: 'https://github.com/settings/apps/openadlc-janedoe',
     placeholderHook: false,
     publicUrl: 'https://openadlc.example.com',
@@ -276,6 +278,106 @@ describe('GitHub delivering to the bridge', () => {
       lastHeard: async () => null,
     }).run(NOW);
     expect(checked).toEqual([]);
+  });
+});
+
+/**
+ * A quick tunnel stopped, Cloudflare refused the first raise with a 429, and
+ * the retry worked. GitHub had nothing to send, so the check said `ok: null`
+ * and the card from before the raise — the old address, "tries again at" —
+ * stayed on the board for 22 hours.
+ */
+describe('after a new tunnel works and GitHub has not delivered to it yet', () => {
+  const OLD = 'https://calm-badger-42.trycloudflare.com';
+  const NEW = 'https://brisk-otter-7.trycloudflare.com';
+  const at = (minutes: number) => new Date(NOW.getTime() - minutes * 60_000);
+  const textOf = (answer: Awaited<ReturnType<typeof webhookAnswer>>): string =>
+    answer && 'detail' in answer ? `${answer.title}\n${answer.detail}` : '';
+
+  /** The new tunnel up, the app pointed at it, the address answering, and nothing delivered since. */
+  const raised = (partial: Partial<WebhookStatus> = {}) =>
+    webhookStatus({
+      hearing: 'never',
+      lastDelivery: null,
+      publicUrl: NEW,
+      webhookUrl: `${NEW}/webhooks/github`,
+      github: { url: `${NEW}/webhooks/github`, secretSet: true },
+      tunnel: { running: true, url: NEW, since: minutesAgo(30), detail: '' },
+      revived: { at: minutesAgo(30), from: OLD, to: NEW, error: null },
+      watch: { keeps: true, answered: true, failingSince: null, held: null, notBefore: null },
+      ...partial,
+    });
+  // Older than the 48 hours in which a delivery the bridge took proves it hears on its own:
+  // a quiet install's, which is when GitHub's list is empty and this happens.
+  const HEARD_BEFORE = minutesAgo(3 * 24 * 60);
+
+  it('replaces the stopped-tunnel card with a warning naming the new address, and a delivery clears it', async () => {
+    // Run 1: cloudflared stopped.
+    const stopped = webhookStatus({
+      stale: true,
+      publicUrl: OLD,
+      webhookUrl: `${OLD}/webhooks/github`,
+      tunnel: { running: false, url: '', since: null, detail: '' },
+      watch: { keeps: true, answered: true, failingSince: null, held: null, notBefore: null },
+    });
+    const one = nextRow(null, 'webhook', (await webhookAnswer(stopped, HEARD_BEFORE))!, at(180));
+    expect(one.row).toMatchObject({ state: 'failing', severity: 'blocking', title: 'GitHub is delivering to a tunnel that has stopped' });
+
+    // Run 2: raising a new one failed.
+    const refused = await webhookAnswer(
+      {
+        ...stopped,
+        revived: { at: minutesAgo(170), from: OLD, to: null, error: '429 Too Many Requests' },
+        watch: { ...stopped.watch, notBefore: minutesAgo(140) },
+      },
+      HEARD_BEFORE,
+    );
+    const two = nextRow(one.row, 'webhook', refused!, at(170));
+    expect(two.row).toMatchObject({ state: 'failing', severity: 'blocking', title: 'GitHub is delivering to a tunnel that has stopped' });
+    expect(two.row.detail).toContain('429');
+    expect(two.row.detail).toContain('tries again at');
+
+    // Run 3: the retry raised NEW, the app points at it, it answers, and GitHub has sent nothing.
+    const three = nextRow(two.row, 'webhook', (await webhookAnswer(raised(), HEARD_BEFORE))!, NOW);
+    expect(three.row).toMatchObject({ state: 'failing', severity: 'warning', title: 'GitHub has not delivered to the new address yet' });
+    const said = `${three.row.title}\n${three.row.detail}`;
+    expect(said).not.toContain('a tunnel that has stopped');
+    expect(said).not.toContain(OLD);
+    expect(said).not.toContain('tries again');
+    expect(said).toContain(`${NEW}/webhooks/github`);
+    expect(said).toContain('first delivery');
+    // A warning is nobody's to be told about, however long it has stood.
+    expect(Date.parse(three.row.failingSince!)).toBeLessThan(NOW.getTime() - 5 * 60_000);
+    expect(notificationsDue([three.row], NOW)).toEqual([]);
+
+    // Run 4: GitHub delivers to NEW.
+    const delivered = raised({
+      hearing: 'heard',
+      lastDelivery: { event: 'issue_comment', action: 'created', statusCode: 200, deliveredAt: minutesAgo(1), redelivery: false },
+    });
+    const four = nextRow(three.row, 'webhook', (await webhookAnswer(delivered, minutesAgo(1)))!, NOW);
+    expect(four.row).toMatchObject({ state: 'ok', fixedTitle: 'GitHub is delivering again' });
+  });
+
+  it('is a warning naming the new address before its first try from here has answered', async () => {
+    const answer = await webhookAnswer(raised({ watch: { keeps: true, answered: false, failingSince: null, held: null, notBefore: null } }), HEARD_BEFORE);
+    expect(answer).toMatchObject({ ok: false, severity: 'warning' });
+    expect(textOf(answer)).toContain(`still trying ${NEW}/webhooks/github`);
+    expect(textOf(answer)).not.toContain(OLD);
+  });
+
+  it('says when OpenADLC raised it, only when the raise was to this address', async () => {
+    expect(textOf(await webhookAnswer(raised(), HEARD_BEFORE))).toContain('OpenADLC raised this tunnel at 2026-09-25 11:30 UTC');
+    expect(textOf(await webhookAnswer(raised({ revived: null }), HEARD_BEFORE))).not.toContain('raised this tunnel');
+  });
+
+  it('says nothing either way for an app that has never delivered, whose Active switch may be off', async () => {
+    expect(await webhookAnswer(raised(), null)).toMatchObject({ ok: null });
+  });
+
+  it('says nothing either way for an address failing its tries, or one this bridge does not keep', async () => {
+    expect(await webhookAnswer(raised({ watch: { keeps: true, answered: false, failingSince: minutesAgo(10), held: null, notBefore: null } }), HEARD_BEFORE)).toMatchObject({ ok: null });
+    expect(await webhookAnswer(raised({ watch: { keeps: false, answered: false, failingSince: null, held: null, notBefore: null } }), HEARD_BEFORE)).toMatchObject({ ok: null });
   });
 });
 

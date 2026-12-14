@@ -130,6 +130,38 @@ describe('the webhook step when GitHub has sent nothing', () => {
     expect(html).toContain(`<a href="${SETTINGS}"`);
   });
 
+  it('does not ask for the switch on an app that has delivered before', () => {
+    // GitHub's list is empty after three quiet days, or after a repoint to a
+    // new tunnel; the bridge's own last delivery says the switch is on.
+    const html = renderToStaticMarkup(
+      <WebhookNotHeard status={{ ...unheard, hearing: 'never', unheard: [], heardBefore: '2026-09-24T15:00:00Z' }} checking={false} onCheck={() => undefined} now={NOW} />,
+    ).replace(/<!-- -->/g, '');
+    expect(html).toContain('GitHub has delivered to OpenADLC before (last 3 h ago) and has sent nothing to this address yet.');
+    expect(html).toContain('The next comment, review or push in the repository is its first delivery here.');
+    expect(html).not.toContain('tick');
+    expect(html).not.toContain('Active');
+    expect(html).not.toContain('has not delivered anything yet');
+    expect(html).not.toContain('<ol');
+    expect(html).not.toContain(`<a href="${SETTINGS}"`);
+    expect(html).toContain(URL);
+    expect(html).toContain('check again');
+  });
+
+  it('keeps today’s text and list for an app that has never delivered, or a bridge that does not say', () => {
+    for (const heardBefore of [null, undefined]) {
+      const html = renderNotHeard({ ...unheard, hearing: 'never', unheard: [], heardBefore });
+      expect(html).toContain('GitHub has not delivered anything yet');
+      expect(html).toContain('tick <span class="font-medium">Active</span>');
+      expect(html).toContain('<ol');
+    }
+  });
+
+  it('keeps asking for the switch when GitHub is not sending, whatever it delivered before', () => {
+    const html = renderNotHeard({ ...unheard, heardBefore: '2026-09-20T15:00:00Z' });
+    expect(html).toContain('GitHub is not sending events to OpenADLC.');
+    expect(html).toContain('tick <span class="font-medium">Active</span>');
+  });
+
   it('keeps the way to take a running tunnel down, as setting it up promised', () => {
     const html = renderToStaticMarkup(
       <WebhookNotHeard

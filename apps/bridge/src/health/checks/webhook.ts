@@ -80,6 +80,41 @@ function failing(title: string, detail: string, action: HealthAction = STEP, fac
 }
 
 /**
+ * A tunnel this bridge keeps and runs, at the address GitHub has, on an app
+ * that has delivered before, with nothing delivered to it yet: a warning that
+ * names the new address, or null when that is not the state.
+ *
+ * `ok: null` here kept the card from before the raise — "a tunnel that has
+ * stopped", the old address, "tries again at" — for as long as GitHub had
+ * nothing to send: `nextRow` keeps a failing row on no answer. A quick tunnel
+ * raised after a 429 left that card on the board for 22 hours. "Has delivered
+ * before" is the bridge's own last delivery, never GitHub's list, which is
+ * empty after three quiet days (docs/adr/0107).
+ *
+ * An address failing its probes is left to `ok: null`: the watch does not
+ * replace one that never answered, and this is not the card to say so.
+ */
+function newAddress(status: WebhookStatus, lastHeard: string | null): CheckResult | null {
+  const { watch, tunnel, revived } = status;
+  if (!lastHeard || !status.configured || !watch.keeps || !tunnel.running || tunnel.url !== status.publicUrl) return null;
+  if (watch.failingSince) return null;
+  const raised = revived?.to === status.publicUrl && !revived.error ? `OpenADLC raised this tunnel at ${utc(revived.at)} and pointed the app at it. ` : '';
+  const answers = watch.answered
+    ? `${status.webhookUrl} answers from this machine`
+    : `OpenADLC is still trying ${status.webhookUrl} from this machine`;
+  return {
+    ok: false,
+    severity: 'warning',
+    title: 'GitHub has not delivered to the new address yet',
+    detail:
+      `${raised}${answers}, and OpenADLC waits for GitHub’s first delivery there, which the next comment, review or push in the repository sends. ` +
+      'Nothing needs doing; this clears when it arrives.',
+    action: STEP,
+    facts: {},
+  };
+}
+
+/**
  * What happened on GitHub that the bridge has not heard about since: reconcile
  * found it by reading the repository, and no delivery has arrived after the
  * finding. See `unheard.ts`.
@@ -231,6 +266,8 @@ export function webhookCheck(reader: WebhookReader): HealthCheck {
 
       if (status.hearing === 'heard' || hears) return [{ ok: true, fixed: 'GitHub is delivering again' }];
       if (status.hearing === 'never') {
+        const fresh = newAddress(status, lastHeard);
+        if (fresh) return [fresh];
         return [{ ok: null, reason: 'nothing has happened on GitHub yet that it would have delivered' }];
       }
       return [{ ok: null, reason: 'GitHub could not be asked what it has delivered' }];
