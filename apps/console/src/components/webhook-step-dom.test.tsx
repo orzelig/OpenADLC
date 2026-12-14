@@ -86,6 +86,40 @@ describe('setting it up', () => {
   });
 });
 
+describe('a new address GitHub has not delivered to yet', () => {
+  async function shown(status: WebhookStatus): Promise<string> {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(status), { status: 200 })));
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+    await act(async () => root.render(<WebhookStep />));
+    return host.textContent ?? '';
+  }
+  const quiet: WebhookStatus = { ...READY, ready: false, configured: true, hearing: 'never', unheard: [], settingsUrl: 'https://github.com/settings/apps/openadlc-janedoe' };
+
+  it('does not ask to tick Active on an app that has delivered before', async () => {
+    const text = await shown({ ...quiet, heardBefore: '2026-09-20T15:00:00Z' });
+    expect(text).toContain('GitHub has delivered to OpenADLC before');
+    expect(text).toContain(READY.webhookUrl);
+    expect(text).not.toContain('tick Active');
+    expect(text).not.toContain('has not delivered anything yet');
+  });
+
+  it('does not say this address was sent nothing when the last delivery came after the tunnel started', async () => {
+    const text = await shown({ ...quiet, heardBefore: '2026-09-24T18:30:00Z' });
+    expect(text).not.toContain('has sent nothing to this address yet');
+    expect(text).toContain('GitHub last delivered to OpenADLC');
+    expect(text).not.toContain('tick Active');
+  });
+
+  it('asks to tick Active on an app that has never delivered', async () => {
+    const text = await shown({ ...quiet, heardBefore: null });
+    expect(text).toContain('has not delivered anything yet');
+    expect(text).toContain('tick Active');
+  });
+});
+
 describe('a machine without cloudflared', () => {
   it('says how to install it on a Mac and on Linux, not Homebrew alone', async () => {
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;

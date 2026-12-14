@@ -113,11 +113,12 @@ export function telemetryOverrides(env: Record<string, string | undefined> = {})
  * skipped whatever the config home says, `trusted` included, which leaves the
  * home's settings and OpenADLC's flags. Measured in the bot image, codex
  * 0.155.1 on `exec` and `exec resume`, and codex 0.170.0 on `exec` against a
- * home that trusts the worktree (engines.test.ts). The
- * sandbox and approval policy are unchanged: `exec` holds approvals at
- * `never` either way. One inline table, since a dotted `-c projects."<path>"`
- * key is not read as one. The path as given and as resolved, since Codex
- * keys trust by the path it resolves.
+ * home that trusts the worktree (engines.test.ts). The sandbox is
+ * unchanged, and so are approvals, which `NO_APPROVALS` holds at `never`:
+ * since codex 0.176 an untrusted project would otherwise ask for them. One
+ * inline table, since a dotted `-c projects."<path>"` key is not read as one.
+ * The path as given and as resolved, since Codex keys trust by the path it
+ * resolves.
  */
 export function untrustedWorktree(workdir: string): string[] {
   const paths = new Set([resolve(workdir)]);
@@ -129,6 +130,21 @@ export function untrustedWorktree(workdir: string): string[] {
   const entries = [...paths].map((path) => `${JSON.stringify(path)}={trust_level="untrusted"}`);
   return ['-c', `projects={${entries.join(',')}}`];
 }
+
+/**
+ * Approvals held at `never`, said outright on `exec` and `exec resume`.
+ *
+ * Up to codex 0.173, `codex exec` held approvals at `never` on its own, so
+ * nothing here set them. codex 0.176 takes the policy the untrusted worktree
+ * (`untrustedWorktree`) implies instead, asks a person to approve each
+ * command, and, with no one to ask, rejects it: every command a reviewer ran
+ * failed with `Rejected("approval request failed")`, and it could neither read
+ * the diff nor post its review. Measured in the bot image against a stand-in
+ * model, with the worktree still untrusted: 0.176 refuses `git --version`
+ * without this and runs it with it, and 0.173 runs it either way. What a
+ * command may do is the sandbox's to say (`sandboxArgs`), as it was.
+ */
+const NO_APPROVALS = ['-c', 'approval_policy="never"'];
 
 /** The attachments Codex takes as images, by extension (hostd names each by its type). */
 const IMAGE = /\.(?:png|jpe?g|gif|webp)$/i;
@@ -204,6 +220,7 @@ export class CodexEngine implements Engine {
       ...EFFORT,
       ...telemetryOverrides(input.env),
       ...untrustedWorktree(input.workdir),
+      ...NO_APPROVALS,
       ...(images.length > 0 ? [`--image=${images.join(',')}`] : []),
       '--skip-git-repo-check',
       '-',
@@ -261,6 +278,7 @@ export class CodexEngine implements Engine {
       ...EFFORT,
       ...telemetryOverrides(input.env),
       ...untrustedWorktree(input.workdir),
+      ...NO_APPROVALS,
       '--skip-git-repo-check',
     ];
   }

@@ -912,6 +912,21 @@ then `openadlc down && openadlc up`. The `local` driver never sets it: Codex kee
 own sandbox there, and on a Linux host that cannot make a user namespace it
 fails the same way.
 
+## Codex rejects every command with "approval request failed"
+
+**What it means.** A Codex seat's every command, `git status` and `ls`
+included, fails with `Rejected("approval request failed")`, and a reviewer ends
+without reading the diff or posting its review. codex 0.176 asks a person to
+approve each command in a worktree named untrusted, which every Codex
+invocation names it, and `codex exec`, with no one to ask, rejects the request.
+OpenADLC holds Codex's approvals at `never` on `exec` and `exec resume`
+(`packages/engines/src/codex.ts`); a release from before that does not, and
+fails this way once the engine update takes codex 0.176 or later.
+
+**What to do.** Update OpenADLC (Settings → System). Until then, Settings →
+System → **Roll back to the previous image** puts the earlier Codex back, and
+the next engine update skips the versions the rollback undid.
+
 ## Webhooks do not arrive
 
 **What you see.** The board lags GitHub by up to a quarter of an hour — how often
@@ -985,10 +1000,21 @@ happened on GitHub that nothing was delivered for. Its step is
 | GitHub delivers somewhere other than this bridge · The app’s webhook is not set up for this bridge | Set it up again on the step, which writes the address and the secret to both sides |
 | OpenADLC refuses what GitHub delivers | GitHub signs with a secret OpenADLC does not hold (401); set it up again on the step |
 | GitHub is not sending events to OpenADLC | Open the app's settings and turn on **Active** under Webhook |
+| GitHub has not delivered to the new address yet | A warning, not a blocking card: nothing needs doing. OpenADLC raised a new tunnel, the app points at it and it answers (or OpenADLC is still trying it), and GitHub has not sent anything there yet. It clears with GitHub's first delivery, which the next comment, review or push sends |
 
-The last is the one switch no API reaches: an app created before the install had
+**GitHub is not sending events to OpenADLC** is the one switch no API reaches: an app created before the install had
 an address is created with its webhook off, and everything OpenADLC can set is then
-right while GitHub sends nothing. Without `cloudflared` the step says
+right while GitHub sends nothing. The webhook step asks you to tick **Active**
+only for an app that has never delivered to OpenADLC. GitHub keeps three days
+of deliveries, so on a quiet install, or after a new tunnel, its list is empty
+for an app that has delivered for weeks. When the tunnel started after that
+last delivery, the step says GitHub delivered before, when it last did, and
+that the next comment, review or push is its first delivery to this address;
+otherwise it says when GitHub last delivered and that it has had nothing to
+send since. The first of these on the board is the warning above, read from
+the bridge's own last delivery; a tunnel that delivered before the repository
+went quiet raises no card
+(docs/adr/0107-a-new-address-github-has-not-delivered-to-is-a-warning.md). Without `cloudflared` the step says
 `cloudflared is not installed`; on a Mac, `brew install cloudflared`, and on Linux,
 Cloudflare's `cloudflared` package for your distribution. Or give the bridge a
 public address instead.

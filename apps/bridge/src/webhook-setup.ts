@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { accessSync, constants } from 'node:fs';
 import { join } from 'node:path';
-import { settings } from '@openadlc/db';
+import { lastGithubDelivery, settings } from '@openadlc/db';
 import {
   appJwt,
   appPrivateKeyRef,
@@ -83,6 +83,19 @@ export const NOT_SENDING = 'GitHub is not sending events to OpenADLC. Open the a
  */
 export function unreached(statusCode: number): boolean {
   return statusCode === 0 || statusCode >= 502;
+}
+
+/**
+ * Whether the bridge's last delivery came before this tunnel started, so
+ * GitHub has delivered nothing to the tunnel's address. Each raise starts a
+ * new quick tunnel at a new address, so the keeper's `since` is the address's
+ * age. An unknown start or an unreadable time is "not known to be new": a
+ * tunnel that delivered for days was told it never had (#436).
+ */
+export function deliveredBefore(heard: string | null, since: string | null): boolean {
+  const at = Date.parse(heard ?? '');
+  const start = Date.parse(since ?? '');
+  return Number.isFinite(at) && Number.isFinite(start) && at < start;
 }
 
 /** How often `watchTunnel` runs (`main.ts`). */
@@ -217,6 +230,14 @@ export interface WebhookStatus {
    * find first — what `silent` rests on, so the page can name it.
    */
   unheard: Unheard[];
+  /**
+   * When the bridge last took a delivery from GitHub, from its own record
+   * (`lastGithubDelivery`), or null when it never has. GitHub lists three days
+   * of deliveries, so on a quiet install `hearing` is `never` for an app that
+   * delivered for weeks, and the step asked a person to tick an Active switch
+   * that was on. This says the app has delivered before.
+   */
+  heardBefore: string | null;
   /** The app's settings page on GitHub, where Active is; null when OpenADLC cannot name the app. */
   settingsUrl: string | null;
   /**
@@ -452,9 +473,14 @@ export class WebhookSetup {
     const toHere = lastDelivery ? this.deliveredHere(lastDelivery) : null;
     if (toHere) this.heardHere(toHere);
 
-    const [settingsUrl, unheard] = await Promise.all([
+    const [settingsUrl, unheard, heardBefore] = await Promise.all([
       credentials ? this.settingsUrlFor(credentials) : Promise.resolve(null),
       readUnheard().catch(() => [] as Unheard[]),
+      // A failed read is "not known to have delivered", which keeps the step's
+      // advice about the Active switch rather than dropping it on a guess.
+      Promise.resolve()
+        .then(() => lastGithubDelivery())
+        .then((delivery) => delivery?.at ?? null, () => null),
     ]);
 
     const status: WebhookStatus = {
@@ -467,6 +493,7 @@ export class WebhookSetup {
         lastDelivery,
         deliveriesRead,
         unheard,
+        heardBefore,
       }),
       settingsUrl,
       lastDelivery,
@@ -503,6 +530,7 @@ export class WebhookSetup {
     lastDelivery: AppHookDelivery | null;
     deliveriesRead: boolean;
     unheard: Unheard[];
+    heardBefore: string | null;
   }): Omit<WebhookStatus, 'lastDelivery' | 'settingsUrl'> {
     const tunnel = this.tunnelState();
     const webhookUrl = input.publicUrl ? `${input.publicUrl.replace(/\/$/, '')}/webhooks/github` : '';
@@ -530,6 +558,7 @@ export class WebhookSetup {
       revived: this.revived,
       watch: this.watchState(input),
       unheard: input.unheard,
+      heardBefore: input.heardBefore,
       placeholderHook: input.github?.url === PLACEHOLDER_HOOK_URL,
       publicUrl: input.publicUrl,
       webhookUrl,
@@ -568,6 +597,7 @@ export class WebhookSetup {
     pointedHere: boolean;
     ready: boolean;
     hearing: Hearing;
+    heardBefore: string | null;
     tunnel: TunnelState;
     unreached: AppHookDelivery | null;
   }): string {
@@ -595,7 +625,16 @@ export class WebhookSetup {
     }
     // Everything OpenADLC can set is right. What is left is whether GitHub sends.
     if (input.hearing === 'silent') return NOT_SENDING;
-    if (input.hearing === 'never') return 'the address and the secret are set, but GitHub has not delivered anything yet';
+    if (input.hearing === 'never') {
+      // GitHub's list is empty after three quiet days, or after a repoint to a
+      // new tunnel: "nothing yet" is wrong for an app that has delivered. And
+      // "not to this address" is wrong when its last delivery came through it.
+      if (!input.heardBefore) return 'the address and the secret are set, but GitHub has not delivered anything yet';
+      const tunnelHere = input.tunnel.running && input.tunnel.url === input.publicUrl;
+      return tunnelHere && deliveredBefore(input.heardBefore, input.tunnel.since)
+        ? `the address and the secret are set, and GitHub has not delivered to this address yet; it last delivered to OpenADLC at ${input.heardBefore}`
+        : `the address and the secret are set, and GitHub lists no delivery from the last three days; it last delivered to OpenADLC at ${input.heardBefore}`;
+    }
     if (input.hearing === 'unknown') return 'the address and the secret are set, but GitHub could not be asked what it has delivered';
     return 'not configured yet';
   }
