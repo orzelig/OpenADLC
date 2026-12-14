@@ -36,6 +36,7 @@ import {
   type EngineUpdaterOptions,
 } from './engine-updates.js';
 import type { SessionModel } from './model-resolution.js';
+import type { CommandProofInput } from './engine-proof.js';
 
 /**
  * The weekly engine update against a Docker, an npm and a build script that
@@ -276,6 +277,7 @@ function updater(
   } = {},
 ) {
   const calls: { model: string; image: string; name: string; env: Record<string, string>; secret: string | null }[] = [];
+  const proved: CommandProofInput[] = [];
   const refresh = vi.fn(async () => ({ refreshed: ['openadlc-atlas-janedoe'], deferred: ['openadlc-cipher-janedoe'] }));
   let clock = Date.parse('2026-09-27T15:00:00.000Z');
   const service = new EngineUpdater({
@@ -294,12 +296,18 @@ function updater(
       calls.push({ model: call.model, image: call.image, name: call.name, env: call.env ?? {}, secret: call.credential.secret });
       return answer?.(call.model) ?? { ok: true, message: 'answered: OK', checkedAt: '2026-09-27T15:01:00.000Z' };
     },
+    // The proof itself runs Docker; engine-proof.test.ts drives it. Here each
+    // engine runs its command, unless a test says otherwise.
+    proveCommand: async (input) => {
+      proved.push(input);
+      return { state: input.cli === 'grok' ? 'skipped' : 'passed', detail: `${input.cli} ran git --version through its own approval: git version 2.39.5` };
+    },
     refresh,
     now: () => new Date((clock += 1000)),
     log: () => undefined,
     ...options,
   });
-  return { service, calls, refresh };
+  return { service, calls, refresh, proved };
 }
 
 /** A host whose `openadlc-bot:latest` carries today's pins, as the build script labels them. */
@@ -1047,6 +1055,105 @@ describe('a candidate that fails a check', () => {
 
     expect(calls[0]?.secret).toBe(KEY);
     expect(JSON.stringify(result)).not.toContain(KEY);
+  });
+});
+
+describe('the command each engine runs from the candidate', () => {
+  // codex 0.176.0 answered its model and refused every command it was asked
+  // to run, and the update that brought it in passed every check (#438).
+  const REFUSED = 'codex 0.176.0 did not run git --version: Rejected("approval request failed")';
+  const codexSeat = (name: string, account: string) => bot({ name, engine: 'codex', model: 'newest:codex', modelAccountId: account });
+
+  it('discards a candidate whose engine refuses its command, naming the engine and the refusal, and calls no model', async () => {
+    const { world, latest } = pinnedHost();
+    world.npm[CODEX] = '0.176.0';
+    const swap = vi.spyOn(EngineUpdater.prototype as unknown as { swap: () => Promise<void> }, 'swap');
+    const { service, calls, refresh } = updater(world, {
+      crew: [bot(), codexSeat('openadlc-cipher-janedoe', OPENAI)],
+      proveCommand: async (input) =>
+        input.cli === 'codex' ? { state: 'failed', detail: REFUSED } : { state: 'passed', detail: 'claude ran git --version' },
+    });
+
+    const result = await service.updateAndWait({ trigger: 'schedule' });
+
+    expect(result.state).toBe('failed');
+    expect(result.reason).toBe(REFUSED);
+    expect(result.checks).toContainEqual({
+      kind: 'command',
+      cli: 'codex',
+      bots: ['openadlc-cipher-janedoe'],
+      state: 'failed',
+      detail: REFUSED,
+    });
+    expect(swap).not.toHaveBeenCalled();
+    swap.mockRestore();
+    expect(world.retags()).toEqual([]);
+    expect(world.calls.some((call) => call.command === 'docker' && call.args[0] === 'tag' && call.args[2] === 'openadlc-bot:latest')).toBe(false);
+    expect(world.tags.get('openadlc-bot:latest')).toBe(latest);
+    expect(world.tags.has('openadlc-bot:candidate')).toBe(false);
+    expect(calls).toEqual([]);
+    expect(refresh).not.toHaveBeenCalled();
+  });
+
+  it('runs once per engine the crew uses, from the candidate, with the model its first seat resolves', async () => {
+    const { world } = pinnedHost();
+    world.npm[CODEX] = '0.176.0';
+    const { service, proved } = updater(world, {
+      crew: [bot(), codexSeat('openadlc-cipher-janedoe', OPENAI), codexSeat('openadlc-sentinel-janedoe', 'another-openai-account')],
+    });
+
+    const result = await service.updateAndWait({ trigger: 'schedule' });
+
+    expect(proved).toEqual([
+      { cli: 'claude', image: 'openadlc-bot:candidate', model: 'claude-opus-5-5', version: PINS[CLAUDE], name: 'openadlc-engines-command-claude' },
+      { cli: 'codex', image: 'openadlc-bot:candidate', model: 'gpt-5.5-codex', version: '0.176.0', name: 'openadlc-engines-command-codex' },
+    ]);
+    const commands = result.checks.filter((check) => check.kind === 'command');
+    expect(commands.map((check) => [check.cli, check.bots])).toEqual([
+      ['claude', ['openadlc-atlas-janedoe']],
+      ['codex', ['openadlc-cipher-janedoe', 'openadlc-sentinel-janedoe']],
+    ]);
+  });
+
+  it('goes on to the model calls and the swap when every engine ran its command', async () => {
+    const { world, latest } = pinnedHost();
+    world.npm[CODEX] = '0.176.0';
+    const { service, calls } = updater(world, { crew: [bot(), codexSeat('openadlc-cipher-janedoe', OPENAI)] });
+
+    const result = await service.updateAndWait({ trigger: 'schedule' });
+
+    expect(result.state).toBe('updated');
+    expect(result.checks.map((check) => check.kind)).toEqual(['cli', 'cli', 'cli', 'command', 'command', 'model', 'model']);
+    expect(calls.map((call) => call.model)).toEqual(['claude-opus-5-5', 'gpt-5.5-codex']);
+    expect(world.tags.get('openadlc-bot:previous')).toBe(latest);
+  });
+
+  it('is not held up by an engine the proof cannot run, which its model call proves instead', async () => {
+    const { world } = pinnedHost();
+    world.npm[GROK] = '1.0.42';
+    const { service, calls } = updater(world, { crew: [bot({ name: 'openadlc-vega-janedoe', engine: 'grok', model: 'grok-4.7', modelAccountId: null })] });
+
+    const result = await service.updateAndWait({ trigger: 'schedule' });
+
+    expect(result.checks.find((check) => check.kind === 'command')).toMatchObject({ cli: 'grok', state: 'skipped' });
+    expect(calls.map((call) => call.model)).toEqual(['grok-4.7']);
+    expect(result.state).toBe('updated');
+  });
+
+  it('fails the candidate, rather than the run, when the proof itself throws', async () => {
+    const { world, latest } = pinnedHost();
+    world.npm[CLAUDE] = '2.1.290';
+    const { service } = updater(world, {
+      proveCommand: async () => {
+        throw new Error('ENOSPC: no space left on device');
+      },
+    });
+
+    const result = await service.updateAndWait({ trigger: 'schedule' });
+
+    expect(result.state).toBe('failed');
+    expect(result.reason).toBe('claude could not be asked to run a command: ENOSPC: no space left on device');
+    expect(world.tags.get('openadlc-bot:latest')).toBe(latest);
   });
 });
 

@@ -2980,14 +2980,36 @@ What a run does, on hostd:
    the same script, pinned to the newer versions of those tools and to the
    versions in use of the rest, and proves it the way a task will use it: each CLI is found
    on the PATH a session gets (`env -i`) and reports the version it was built
-   with, and every distinct engine, account and model the crew is assigned is
+   with. Then each engine the crew uses runs one command a task is allowed,
+   `git --version`, once per engine:
+   - It runs from the candidate, through the engine's own adapter, so with the
+     exact flags a task gets, and under pr-review's tools policy, so through the
+     engine's own command approval.
+   - The model is a stand-in that runs inside the same container. It asks for
+     the command with the shell tool the engine offers, and records what comes
+     back.
+   - The container has no network and no credential, and no model is called.
+   - The check passes only when the result says `git version`.
+   - An engine that refuses the command fails the candidate, with the engine,
+     its version and the refusal in its own words. For example: `codex
+     0.176.0 did not run git --version: Rejected("approval request failed")`.
+
+   This is done for Claude Code and Codex. Grok Build cannot yet be pointed at
+   a stand-in model, so its check is skipped ("grok cannot be pointed at a
+   stand-in model; proved by its model call only"), and its model call below
+   is what proves it.
+
+   Last, every distinct engine, account and model the crew is assigned is
    called once — "Reply with exactly: OK" — from the candidate, with the
    credential a task on it would present and the model a task would resolve
    (`newest:opus` is whatever it names that day). A subscription is called
    with its login mounted, as its bots have it. A bot with no credential at
-   all is skipped; any other failure — a CLI missing, a refused key, a model
-   the new CLI will not call — discards the candidate, and `openadlc-bot:latest`
-   is untouched.
+   all is skipped. Any other failure discards the candidate, and
+   `openadlc-bot:latest` is untouched. Failures include a CLI missing, a
+   command refused, a refused key, and a model the new CLI will not call. The
+   model calls are made only once the command checks have passed, so a
+   refusing engine costs no call
+   ([ADR 0108](adr/0108-an-engine-update-proves-each-engine-runs-a-command-against-a-stand-in.md)).
 4. A candidate that passes becomes `openadlc-bot:latest`; the image it replaces
    becomes `openadlc-bot:previous`. The next task of every bot starts on it,
    since each task starts in a new container; a running task finishes on the
