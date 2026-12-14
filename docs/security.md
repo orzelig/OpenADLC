@@ -654,7 +654,11 @@ names the worktree untrusted
 `.codex/` does not apply even when the config home trusts the worktree;
 measured with codex 0.155.1 in the bot image, on `exec` and `exec resume`, and
 with codex 0.170.0 in `packages/engines/src/engines.test.ts` where `codex` is
-installed, against a config home that trusts the worktree. The config home's own `config.toml`, `AGENTS.md`,
+installed, against a config home that trusts the worktree. From codex 0.176 an
+untrusted project also makes Codex ask a person to approve each command, which
+`codex exec` rejects at once, so every invocation holds approvals at `never` as
+well (`-c approval_policy="never"`): what a command may do is the sandbox's to
+say, as it was. The config home's own `config.toml`, `AGENTS.md`,
 `AGENTS.override.md` and `.env`, and Grok's `managed_config.toml` and
 `requirements.toml`, are, under the docker driver, read-only mounts of the
 account's published files rather than the shared login's, so a previous
