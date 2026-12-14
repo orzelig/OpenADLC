@@ -912,6 +912,21 @@ then `openadlc down && openadlc up`. The `local` driver never sets it: Codex kee
 own sandbox there, and on a Linux host that cannot make a user namespace it
 fails the same way.
 
+## Codex rejects every command with "approval request failed"
+
+**What it means.** A Codex seat's every command, `git status` and `ls`
+included, fails with `Rejected("approval request failed")`, and a reviewer ends
+without reading the diff or posting its review. codex 0.176 asks a person to
+approve each command in a worktree named untrusted, which every Codex
+invocation names it, and `codex exec`, with no one to ask, rejects the request.
+OpenADLC holds Codex's approvals at `never` on `exec` and `exec resume`
+(`packages/engines/src/codex.ts`); a release from before that does not, and
+fails this way once the engine update takes codex 0.176 or later.
+
+**What to do.** Update OpenADLC (Settings → System). Until then, Settings →
+System → **Roll back to the previous image** puts the earlier Codex back, and
+the next engine update skips the versions the rollback undid.
+
 ## Webhooks do not arrive
 
 **What you see.** The board lags GitHub by up to a quarter of an hour — how often
