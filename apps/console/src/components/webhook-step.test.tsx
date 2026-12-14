@@ -147,6 +147,31 @@ describe('the webhook step when GitHub has sent nothing', () => {
     expect(html).toContain('check again');
   });
 
+  it('does not say this address was sent nothing when the last delivery came through this tunnel', () => {
+    // A tunnel that delivered for days, on a repository quiet for three:
+    // GitHub's list is empty, but its last delivery came to this address.
+    const html = renderToStaticMarkup(
+      <WebhookNotHeard status={{ ...unheard, hearing: 'never', unheard: [], heardBefore: '2026-09-24T18:00:00Z' }} checking={false} onCheck={() => undefined} now={NOW} />,
+    ).replace(/<!-- -->/g, '');
+    expect(html).not.toContain('has sent nothing to this address yet');
+    expect(html).not.toContain('first delivery');
+    expect(html).toContain('GitHub last delivered to OpenADLC');
+    expect(html).toContain('has had nothing to send since');
+    expect(html).not.toContain('tick');
+    expect(html).not.toContain('<ol');
+  });
+
+  it('does not call an address new when the tunnel’s start is unknown, or the address is not the tunnel’s', () => {
+    for (const tunnel of [
+      { running: true, url: 'https://example-tunnel.trycloudflare.com', since: null, detail: '' },
+      { running: false, url: '', since: null, detail: '' },
+    ]) {
+      const html = renderNotHeard({ ...unheard, hearing: 'never', unheard: [], heardBefore: '2026-09-24T15:00:00Z', tunnel });
+      expect(html).not.toContain('has sent nothing to this address yet');
+      expect(html).toContain('has had nothing to send since');
+    }
+  });
+
   it('keeps today’s text and list for an app that has never delivered, or a bridge that does not say', () => {
     for (const heardBefore of [null, undefined]) {
       const html = renderNotHeard({ ...unheard, hearing: 'never', unheard: [], heardBefore });

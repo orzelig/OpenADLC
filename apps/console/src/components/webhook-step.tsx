@@ -95,6 +95,20 @@ function ago(when: string, now: number): string {
 }
 
 /**
+ * Whether the tunnel serving the stored address started after the last
+ * delivery, so GitHub has sent nothing to this address. Each raise is a new
+ * quick tunnel at a new address. Without it a tunnel that had delivered for
+ * days was told it had been sent nothing, after three quiet days (#436).
+ */
+function newTunnel(status: WebhookStatus, heardBefore: string): boolean {
+  const { tunnel } = status;
+  if (!tunnel.running || tunnel.url !== status.publicUrl) return false;
+  const at = Date.parse(heardBefore);
+  const start = Date.parse(tunnel.since ?? '');
+  return Number.isFinite(at) && Number.isFinite(start) && at < start;
+}
+
+/**
  * What GitHub's own record of its last delivery says, as a sentence and a tone.
  *
  * The evidence the whole path works — GitHub, the tunnel, the bridge, the
@@ -263,11 +277,16 @@ export function WebhookNotHeard({
         <Row tone="plain">
           The address and the secret are on your app, but GitHub could not be asked what it has delivered.
         </Row>
-      ) : heardBefore ? (
+      ) : heardBefore && newTunnel(status, heardBefore) ? (
         <Row tone="plain">
           The address and the secret are on your app. GitHub has delivered to OpenADLC before (last {ago(heardBefore, now)})
           and has sent nothing to this address yet. The next comment, review or push in the repository is its first
           delivery here.
+        </Row>
+      ) : heardBefore ? (
+        <Row tone="plain">
+          The address and the secret are on your app. GitHub last delivered to OpenADLC {ago(heardBefore, now)} and has
+          had nothing to send since. The next comment, review or push in the repository sends one.
         </Row>
       ) : (
         <Row tone="plain">

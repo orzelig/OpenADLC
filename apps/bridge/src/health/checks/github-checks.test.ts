@@ -379,6 +379,16 @@ describe('after a new tunnel works and GitHub has not delivered to it yet', () =
     expect(await webhookAnswer(raised({ watch: { keeps: true, answered: false, failingSince: minutesAgo(10), held: null, notBefore: null } }), HEARD_BEFORE)).toMatchObject({ ok: null });
     expect(await webhookAnswer(raised({ watch: { keeps: false, answered: false, failingSince: null, held: null, notBefore: null } }), HEARD_BEFORE)).toMatchObject({ ok: null });
   });
+
+  it('says nothing either way for a tunnel GitHub delivered to before the repository went quiet', async () => {
+    // Raised a week ago, delivered to for days, and quiet for four: GitHub's
+    // list is empty and the last delivery is past 48 hours, but the address
+    // is not new. This was "has not delivered to the new address yet" on every run.
+    const quiet = raised({ revived: null, tunnel: { running: true, url: NEW, since: minutesAgo(7 * 24 * 60), detail: '' } });
+    expect(await webhookAnswer(quiet, minutesAgo(4 * 24 * 60))).toMatchObject({ ok: null });
+    // A tunnel whose start is unknown is not known to be new either.
+    expect(await webhookAnswer(raised({ tunnel: { running: true, url: NEW, since: null, detail: '' } }), HEARD_BEFORE)).toMatchObject({ ok: null });
+  });
 });
 
 // ------------------------------------------------------------------ the app

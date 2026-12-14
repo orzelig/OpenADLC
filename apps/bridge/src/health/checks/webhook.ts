@@ -1,6 +1,6 @@
 import type { HealthAction } from '@openadlc/shared';
 import type { Unheard } from '../../unheard.js';
-import type { WebhookStatus } from '../../webhook-setup.js';
+import { deliveredBefore, type WebhookStatus } from '../../webhook-setup.js';
 import { parseRef } from '../../work.js';
 import type { CheckResult, HealthCheck } from '../types.js';
 import { stepHref } from '../words.js';
@@ -93,10 +93,17 @@ function failing(title: string, detail: string, action: HealthAction = STEP, fac
  *
  * An address failing its probes is left to `ok: null`: the watch does not
  * replace one that never answered, and this is not the card to say so.
+ *
+ * "New" is the last delivery being older than this cloudflared: every raise,
+ * the watch's, a person's or `resume()` at start, is a new quick tunnel at a
+ * new address. Without it a tunnel that had delivered for days, on a
+ * repository quiet for more than three, was told GitHub had never delivered
+ * to it, on every run until the next delivery.
  */
 function newAddress(status: WebhookStatus, lastHeard: string | null): CheckResult | null {
   const { watch, tunnel, revived } = status;
   if (!lastHeard || !status.configured || !watch.keeps || !tunnel.running || tunnel.url !== status.publicUrl) return null;
+  if (!deliveredBefore(lastHeard, tunnel.since)) return null;
   if (watch.failingSince) return null;
   const raised = revived?.to === status.publicUrl && !revived.error ? `OpenADLC raised this tunnel at ${utc(revived.at)} and pointed the app at it. ` : '';
   const answers = watch.answered

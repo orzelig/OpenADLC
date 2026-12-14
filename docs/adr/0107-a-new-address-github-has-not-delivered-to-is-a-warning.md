@@ -29,6 +29,11 @@ these hold:
 - The bridge has taken a delivery before.
 - The webhook is configured.
 - The address is a tunnel the bridge keeps and runs, at the address GitHub has.
+- That tunnel started after the bridge's last delivery (`tunnel.since`). Every
+  raise, the watch's, a person's or `resume()` at bridge start, is a new quick
+  tunnel at a new address, so the keeper's start is the address's age. A
+  tunnel that delivered for days, on a repository quiet for more than three,
+  is not new, and keeps `ok: null`. So does a tunnel whose start is unknown.
 - The watch has not seen that address fail.
 
 The warning, "GitHub has not delivered to the new address yet", names the new
@@ -45,8 +50,12 @@ as before.
 pruning always keeps). It is never read from GitHub's three-day delivery list.
 The check reads it as `lastHeard`, and the webhook step reads it as
 `WebhookStatus.heardBefore`. With it set and `hearing === 'never'`, the step
-does not ask for the Active switch. It says GitHub delivered before and that
-the next comment, review or push is the first delivery to this address.
+does not ask for the Active switch. When the tunnel serving the address
+started after that delivery, it says GitHub delivered before and that the
+next comment, review or push is the first delivery to this address.
+Otherwise it says when GitHub last delivered and that it has had nothing to
+send since: "nothing to this address" would be false for the address the
+last delivery came through.
 
 ## What this rules out
 

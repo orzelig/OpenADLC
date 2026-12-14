@@ -85,6 +85,19 @@ export function unreached(statusCode: number): boolean {
   return statusCode === 0 || statusCode >= 502;
 }
 
+/**
+ * Whether the bridge's last delivery came before this tunnel started, so
+ * GitHub has delivered nothing to the tunnel's address. Each raise starts a
+ * new quick tunnel at a new address, so the keeper's `since` is the address's
+ * age. An unknown start or an unreadable time is "not known to be new": a
+ * tunnel that delivered for days was told it never had (#436).
+ */
+export function deliveredBefore(heard: string | null, since: string | null): boolean {
+  const at = Date.parse(heard ?? '');
+  const start = Date.parse(since ?? '');
+  return Number.isFinite(at) && Number.isFinite(start) && at < start;
+}
+
 /** How often `watchTunnel` runs (`main.ts`). */
 export const TUNNEL_WATCH_MS = 60_000;
 
@@ -614,10 +627,13 @@ export class WebhookSetup {
     if (input.hearing === 'silent') return NOT_SENDING;
     if (input.hearing === 'never') {
       // GitHub's list is empty after three quiet days, or after a repoint to a
-      // new tunnel: "nothing yet" is wrong for an app that has delivered.
-      return input.heardBefore
+      // new tunnel: "nothing yet" is wrong for an app that has delivered. And
+      // "not to this address" is wrong when its last delivery came through it.
+      if (!input.heardBefore) return 'the address and the secret are set, but GitHub has not delivered anything yet';
+      const tunnelHere = input.tunnel.running && input.tunnel.url === input.publicUrl;
+      return tunnelHere && deliveredBefore(input.heardBefore, input.tunnel.since)
         ? `the address and the secret are set, and GitHub has not delivered to this address yet; it last delivered to OpenADLC at ${input.heardBefore}`
-        : 'the address and the secret are set, but GitHub has not delivered anything yet';
+        : `the address and the secret are set, and GitHub lists no delivery from the last three days; it last delivered to OpenADLC at ${input.heardBefore}`;
     }
     if (input.hearing === 'unknown') return 'the address and the secret are set, but GitHub could not be asked what it has delivered';
     return 'not configured yet';

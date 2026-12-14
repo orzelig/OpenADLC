@@ -703,7 +703,33 @@ describe('whether GitHub sends at all', () => {
     expect(status.hearing).toBe('never');
     expect(status.heardBefore).toBe('2026-09-20T08:00:00.000Z');
     expect(status.detail).not.toMatch(/has not delivered anything yet/);
+    // A fixed address has no start to tell a new one by.
+    expect(status.detail).not.toMatch(/not delivered to this address/);
+    expect(status.detail).toContain('GitHub lists no delivery from the last three days; it last delivered to OpenADLC at 2026-09-20T08:00:00.000Z');
+  });
+
+  it('says nothing was delivered to this address only for a tunnel started after the last delivery', async () => {
+    HEARD = { at: '2026-09-20T08:00:00.000Z', type: 'issue_comment' };
+    const setup = await subject();
+    const status = await setup.configure({ mode: 'tunnel' });
+
+    expect(status.hearing).toBe('never');
     expect(status.detail).toContain('GitHub has not delivered to this address yet; it last delivered to OpenADLC at 2026-09-20T08:00:00.000Z');
+  });
+
+  it('does not say "not to this address" when the last delivery came through this tunnel', async () => {
+    // A tunnel that delivered for days on a repository quiet for three: GitHub's
+    // list is empty, but its last delivery came here.
+    const setup = await subject();
+    await setup.configure({ mode: 'tunnel' });
+    const later = new Date(Date.now() + 60_000).toISOString();
+    HEARD = { at: later, type: 'issue_comment' };
+
+    const status = await setup.status();
+
+    expect(status.hearing).toBe('never');
+    expect(status.detail).not.toMatch(/not delivered to this address/);
+    expect(status.detail).toContain(`GitHub lists no delivery from the last three days; it last delivered to OpenADLC at ${later}`);
   });
 
   it('has no last delivery when the bridge never took one, or could not read it', async () => {

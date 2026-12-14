@@ -992,10 +992,13 @@ an address is created with its webhook off, and everything OpenADLC can set is t
 right while GitHub sends nothing. The webhook step asks you to tick **Active**
 only for an app that has never delivered to OpenADLC. GitHub keeps three days
 of deliveries, so on a quiet install, or after a new tunnel, its list is empty
-for an app that has delivered for weeks; the step then says GitHub delivered
-before, when it last did, and that the next comment, review or push is its
-first delivery to this address. The same state on the board is the warning
-above, read from the bridge's own last delivery
+for an app that has delivered for weeks. When the tunnel started after that
+last delivery, the step says GitHub delivered before, when it last did, and
+that the next comment, review or push is its first delivery to this address;
+otherwise it says when GitHub last delivered and that it has had nothing to
+send since. The first of these on the board is the warning above, read from
+the bridge's own last delivery; a tunnel that delivered before the repository
+went quiet raises no card
 (docs/adr/0107-a-new-address-github-has-not-delivered-to-is-a-warning.md). Without `cloudflared` the step says
 `cloudflared is not installed`; on a Mac, `brew install cloudflared`, and on Linux,
 Cloudflare's `cloudflared` package for your distribution. Or give the bridge a

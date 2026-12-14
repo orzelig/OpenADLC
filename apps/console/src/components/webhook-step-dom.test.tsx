@@ -106,6 +106,13 @@ describe('a new address GitHub has not delivered to yet', () => {
     expect(text).not.toContain('has not delivered anything yet');
   });
 
+  it('does not say this address was sent nothing when the last delivery came after the tunnel started', async () => {
+    const text = await shown({ ...quiet, heardBefore: '2026-09-24T18:30:00Z' });
+    expect(text).not.toContain('has sent nothing to this address yet');
+    expect(text).toContain('GitHub last delivered to OpenADLC');
+    expect(text).not.toContain('tick Active');
+  });
+
   it('asks to tick Active on an app that has never delivered', async () => {
     const text = await shown({ ...quiet, heardBefore: null });
     expect(text).toContain('has not delivered anything yet');
