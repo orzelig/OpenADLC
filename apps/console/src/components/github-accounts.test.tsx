@@ -238,7 +238,7 @@ describe('switching a review seat off in the crew table', () => {
     const dom = new DOMParser().parseFromString(`<body>${html}</body>`, 'text/html');
     const switches = [...dom.querySelectorAll('[role="switch"]')];
     expect(switches.map((one) => one.getAttribute('aria-label'))).toEqual(
-      expect.arrayContaining(['second-reviewer: asked to review', 'sre: asked to review']),
+      expect.arrayContaining(['Second reviewer: asked to review', 'SRE: asked to review']),
     );
     expect(switches).toHaveLength(2);
   });
@@ -246,9 +246,9 @@ describe('switching a review seat off in the crew table', () => {
   it('says an off seat is off, since when and by whom', () => {
     const html = renderToStaticMarkup(<CrewTable crew={crew} />);
     const dom = new DOMParser().parseFromString(`<body>${html}</body>`, 'text/html');
-    const sre = dom.querySelector('[aria-label="sre: asked to review"]')!;
+    const sre = dom.querySelector('[aria-label="SRE: asked to review"]')!;
     expect(sre.getAttribute('aria-checked')).toBe('false');
-    expect(dom.querySelector('[aria-label="second-reviewer: asked to review"]')!.getAttribute('aria-checked')).toBe('true');
+    expect(dom.querySelector('[aria-label="Second reviewer: asked to review"]')!.getAttribute('aria-checked')).toBe('true');
     expect(sre.parentElement!.textContent).toContain('Off since');
     expect(sre.parentElement!.textContent).toContain('by jane@example.com');
   });
@@ -260,11 +260,11 @@ describe('switching a review seat off in the crew table', () => {
     const root = createRoot(container);
     try {
       await act(async () => root.render(<CrewTable crew={crew} />));
-      const second = container.querySelector<HTMLButtonElement>('[aria-label="second-reviewer: asked to review"]')!;
+      const second = container.querySelector<HTMLButtonElement>('[aria-label="Second reviewer: asked to review"]')!;
       await act(async () => second.dispatchEvent(new MouseEvent('click', { bubbles: true })));
       await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
       expect(vi.mocked(setReviewSeatAsked)).toHaveBeenCalledWith('second-reviewer', false);
-      const sre = container.querySelector<HTMLButtonElement>('[aria-label="sre: asked to review"]')!;
+      const sre = container.querySelector<HTMLButtonElement>('[aria-label="SRE: asked to review"]')!;
       await act(async () => sre.dispatchEvent(new MouseEvent('click', { bubbles: true })));
       await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
       expect(vi.mocked(setReviewSeatAsked)).toHaveBeenCalledWith('sre', true);
@@ -272,5 +272,110 @@ describe('switching a review seat off in the crew table', () => {
       act(() => root.unmount());
       document.body.innerHTML = '';
     }
+  });
+});
+
+/**
+ * Every role in full at a laptop's width. The title used to be truncated
+ * beside a chip that kept its width, so "Second reviewer" and "Security
+ * reviewer" both read "Sec…". happy-dom lays nothing out, so the classes that
+ * could clip it are what is checked, beside the text.
+ */
+describe('the crew table at a narrow width', () => {
+  const seat = (name: string) => ({ seat: name, switchable: true, off: false, by: null, at: null });
+  const crew: CrewMember[] = [
+    member('intake', 'intake', 'intake', 'Intake'),
+    member('system-engineer', 'system-engineer', 'spec', 'System engineer'),
+    member('builder', 'builder', 'implement', 'Builder'),
+    member('builder-2', 'builder-2', 'implement', 'Builder'),
+    { ...member('sre', 'sre', 'deploy', 'SRE'), reviewSeat: seat('sre') },
+    member('qa', 'qa', 'qa', 'QA'),
+    { ...member('flow', 'automation', 'automation', 'Automation'), engine: 'none', model: 'none' },
+    member('lead-reviewer', 'lead-reviewer', 'review_lead', 'Lead reviewer'),
+    // Connected: its name is the account's handle, and the switch still names the seat.
+    {
+      ...member('irisexampleco', 'second-reviewer', 'review_second', 'Second reviewer'),
+      authorization: 'authorized',
+      githubLogin: 'irisexampleco',
+      reviewSeat: seat('second-reviewer'),
+    },
+    member('security-reviewer', 'security-reviewer', 'review_security', 'Security reviewer'),
+  ];
+  const titles = [
+    'Intake',
+    'System engineer',
+    'Builder',
+    'Builder 2 · builder-2',
+    'SRE',
+    'QA',
+    'Automation',
+    'Lead reviewer',
+    'Second reviewer',
+    'Security reviewer',
+  ];
+  const CLIPPING = ['truncate', 'text-ellipsis', 'overflow-hidden', 'whitespace-nowrap'];
+
+  let root: Root;
+  let container: HTMLElement;
+
+  beforeEach(async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    vi.mocked(setReviewSeatAsked).mockClear();
+    container = document.createElement('div');
+    container.style.width = '360px';
+    document.body.append(container);
+    root = createRoot(container);
+    await act(async () => root.render(<CrewTable crew={crew} />));
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    document.body.innerHTML = '';
+  });
+
+  const botCells = () =>
+    [...container.querySelectorAll('[role="table"] > [role="row"]')].slice(1).map((row) => row.querySelector('[role="cell"]')!);
+
+  it('shows every role title in full, with no ellipsis', () => {
+    const cells = botCells();
+    expect(cells).toHaveLength(titles.length);
+    const texts = cells.map((cell) => cell.textContent ?? '');
+    for (const title of titles) expect(texts.find((text) => text.includes(title)), `${title} in ${JSON.stringify(texts)}`).toBeDefined();
+    for (const text of texts) expect(text).not.toContain('…');
+  });
+
+  it('leaves nothing in a Bot cell that could clip the title, and lets the chip wrap under it', () => {
+    for (const cell of botCells()) {
+      for (const element of [cell, ...cell.querySelectorAll('*')]) {
+        for (const name of CLIPPING) expect(element.classList.contains(name)).toBe(false);
+      }
+      const chip = cell.querySelector('[aria-describedby]')!;
+      expect(chip.parentElement!.classList.contains('flex-wrap')).toBe(true);
+      // The title is the chip's sibling, so the chip is what wraps under it.
+      expect(chip.parentElement!.querySelector(':scope > .font-medium')).not.toBeNull();
+    }
+  });
+
+  it('tells the second reviewer’s row from the security reviewer’s by their full names', () => {
+    const cells = botCells();
+    const second = cells.filter((cell) => cell.textContent!.includes('Second reviewer'));
+    const security = cells.filter((cell) => cell.textContent!.includes('Security reviewer'));
+    expect(second).toHaveLength(1);
+    expect(security).toHaveLength(1);
+    expect(second[0]).not.toBe(security[0]);
+  });
+
+  it('names each switch’s seat by its role title, in its text and its accessible name, even once the seat is connected', async () => {
+    const switches = [...container.querySelectorAll<HTMLButtonElement>('[role="switch"]')];
+    expect(switches.map((one) => one.getAttribute('aria-label'))).toEqual([
+      'SRE: asked to review',
+      'Second reviewer: asked to review',
+    ]);
+    for (const one of switches) expect(one.parentElement!.textContent).toContain(one.getAttribute('aria-label'));
+    expect(container.textContent).not.toContain('irisexampleco: asked to review');
+
+    await act(async () => switches[1]!.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+    expect(vi.mocked(setReviewSeatAsked)).toHaveBeenCalledWith('second-reviewer', false);
   });
 });

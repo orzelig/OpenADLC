@@ -166,12 +166,19 @@ export function CrewTable({
               <div className={cn('grid grid-cols-1 items-center gap-x-3 gap-y-1.5', COLUMNS)}>
                 <span role="cell" className="flex min-w-0 items-center gap-2.5 text-[13px]">
                   <BotAvatar bot={bot} size="md" />
-                  <span className="min-w-0 truncate font-medium text-body">
-                    {roleTitle(bot)}
-                    {addedSeat(bot) && <span className="font-normal text-muted"> · {addedSeat(bot)}</span>}
-                  </span>
-                  <span aria-describedby={`crew-account-${group}`} className="shrink-0">
-                    <Chip title={ACCOUNT_GROUP_TEXT[group].blurb}>{ACCOUNT_GROUP_TEXT[group].label}</Chip>
+                  {/*
+                   * The title wraps and the chip drops under it. Truncated, a
+                   * laptop-width column cut "Second reviewer" and "Security
+                   * reviewer" both to "Sec…", and two rows read the same.
+                   */}
+                  <span className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-0.5">
+                    <span className="min-w-0 break-words font-medium text-body">
+                      {roleTitle(bot)}
+                      {addedSeat(bot) && <span className="font-normal text-muted"> · {addedSeat(bot)}</span>}
+                    </span>
+                    <span aria-describedby={`crew-account-${group}`} className="shrink-0">
+                      <Chip title={ACCOUNT_GROUP_TEXT[group].blurb}>{ACCOUNT_GROUP_TEXT[group].label}</Chip>
+                    </span>
                   </span>
                   {addedSeat(bot) &&
                     (crewSeats.confirming === addedSeat(bot) ? (
@@ -278,8 +285,14 @@ export function CrewTable({
  * blocking seat show none, and the bridge refuses them anyway. While it is
  * off the seat is not asked to review and nothing asks for its account; it is
  * asked again from the next review round once it is on.
+ *
+ * The line names its seat by the row's role title, "Second reviewer: asked to
+ * review", in its text and its accessible name alike. The bot's name it used
+ * to carry is the seat slug only until an account connects, and the account's
+ * handle after, so it told no one which seat a switch was. The bridge is still
+ * asked by the review.yaml seat name.
  */
-export function ReviewSeatSwitch({ bot, reviewSeat }: { bot: Pick<CrewMember, 'name'>; reviewSeat: NonNullable<CrewMember['reviewSeat']> }) {
+export function ReviewSeatSwitch({ bot, reviewSeat }: { bot: CrewMember; reviewSeat: NonNullable<CrewMember['reviewSeat']> }) {
   const router = useRouter();
   const [pending, startTransition] = useTransition();
   const [error, setError] = useState<string | null>(null);
@@ -296,13 +309,14 @@ export function ReviewSeatSwitch({ bot, reviewSeat }: { bot: Pick<CrewMember, 'n
     });
   };
   const since = reviewSeat.off && reviewSeat.at ? new Date(reviewSeat.at) : null;
+  const label = `${roleTitle(bot) || bot.name}: asked to review`;
   return (
     <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px]">
       <button
         type="button"
         role="switch"
         aria-checked={asked}
-        aria-label={`${bot.name}: asked to review`}
+        aria-label={label}
         disabled={pending}
         onClick={flip}
         className={cn(
@@ -313,7 +327,7 @@ export function ReviewSeatSwitch({ bot, reviewSeat }: { bot: Pick<CrewMember, 'n
       >
         <span className={cn('size-3.5 rounded-full bg-body transition-transform', asked ? 'translate-x-[18px]' : 'translate-x-[2px]')} />
       </button>
-      <span className="text-body">Asked to review</span>
+      <span className="text-body">{label}</span>
       {reviewSeat.off && (
         <span className="text-muted">
           Off{since && !Number.isNaN(since.getTime()) ? ` since ${since.toLocaleDateString()}` : ''}
