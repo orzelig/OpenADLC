@@ -13067,11 +13067,13 @@ describe('a push no synchronize was delivered for, taken up by the gate sweep (#
     vi.mocked(db.lastEventAt).mockImplementation(
       async (type, fields) => [...log].reverse().find((event) => event.type === type && matches(event, fields))?.at ?? null,
     );
+    // Each row's id is its place in the log, as the table's serial id is.
     vi.mocked(db.listEventsOfTypeWith).mockImplementation(async (type, fields) =>
-      [...log]
-        .reverse()
+      log
+        .map((event, id) => ({ id, at: event.at, type: event.type, payload: event.payload }))
         .filter((event) => event.type === type && matches(event, fields))
-        .map((event, index) => ({ id: index, at: event.at, payload: event.payload })),
+        .reverse()
+        .map(({ id, at, payload }) => ({ id, at, payload })),
     );
     // Who holds each lock, so two takers really wait on each other as Postgres's would.
     vi.mocked(db.withAdvisoryLock).mockImplementation(async (key, fn) => {
@@ -13164,13 +13166,13 @@ describe('a push no synchronize was delivered for, taken up by the gate sweep (#
     return { webhooks, automation, taskService, open, gates, github, reviewsOnB };
   }
 
-  function delivered(webhooks: Webhooks, sender = BUILDER.name) {
+  function delivered(webhooks: Webhooks, sender = BUILDER.name, push: { before: string; head: string } = { before: A, head: B }) {
     return webhooks.receive(
       'pull_request',
       {
         action: 'synchronize',
-        before: A,
-        pull_request: { ...PULL, state: 'open' },
+        before: push.before,
+        pull_request: { ...PULL, head: { ...PULL.head, sha: push.head }, state: 'open' },
         repository: { name: 'openadlc', full_name: 'janedoe/openadlc' },
         sender: { login: sender },
       } as never,
@@ -13208,6 +13210,25 @@ describe('a push no synchronize was delivered for, taken up by the gate sweep (#
       expect(reviewsOnB()).toEqual([SECOND.id, SECURITY.id]);
       expect(automation.dismissStaleApprovals).toHaveBeenCalledTimes(1);
       expect(logged).toContain(`[bridge] ${SUBJECT}: 7195638 was already taken up; this push is not handled again`);
+    });
+
+    it('handles a push back to a head taken up before: A to B to A opens a round on A again, and asks the seats B’s round dismissed', async () => {
+      // A was itself a push, taken up with its round.
+      log.push({ type: HEAD_TAKEN_UP, payload: { subjectRef: SUBJECT, sha: A, before: X }, at: '2026-12-17T01:00:00.000Z' });
+      const { webhooks, automation, open } = bridge();
+
+      await delivered(webhooks);
+      await delivered(webhooks, BUILDER.name, { before: B, head: A });
+
+      expect(roundsOn(A)).toHaveLength(2);
+      expect(of(HEAD_TAKEN_UP)).toEqual([
+        { subjectRef: SUBJECT, sha: A, before: X },
+        { subjectRef: SUBJECT, sha: B, before: A },
+        { subjectRef: SUBJECT, sha: A, before: B },
+      ]);
+      expect(automation.dismissStaleApprovals).toHaveBeenCalledTimes(2);
+      expect(open.mock.calls.filter(([input]) => input.bot === SECOND.name)).toHaveLength(2);
+      expect(logged.some((line) => line.includes('was already taken up'))).toBe(false);
     });
   });
 
@@ -13313,18 +13334,18 @@ describe('a push no synchronize was delivered for, taken up by the gate sweep (#
     expect(roundsOn(B)).toEqual([]);
   });
 
+  const unread = '7195638 was pushed with no delivery, and who pushed it could not be read from GitHub; the gate sweep asks again';
+  const unreached = "7195638 was pushed with no delivery, and GitHub's activity does not reach back to a1a1a1a; who pushed it could not be read";
   it.each([
-    ['cannot be read', async (): Promise<Push[]> => Promise.reject(new Error('GitHub answered 502'))],
-    ['does not reach the head last taken up', async (): Promise<Push[]> => [{ before: X, after: B, actor: BUILDER.name, at: '2026-12-17T01:40:00Z' }]],
-    ['names no pusher', async (): Promise<Push[]> => [{ before: A, after: B, actor: null, at: '2026-12-17T01:40:00Z' }]],
-  ])('waits with the gate pending when the branch’s activity %s, and takes the head up once it can be read', async (_name, pushes) => {
+    ['cannot be read', async (): Promise<Push[]> => Promise.reject(new Error('GitHub answered 502')), unread],
+    ['does not reach the head last taken up', async (): Promise<Push[]> => [{ before: X, after: B, actor: BUILDER.name, at: '2026-12-17T01:40:00Z' }], unreached],
+    ['names no pusher', async (): Promise<Push[]> => [{ before: A, after: B, actor: null, at: '2026-12-17T01:40:00Z' }], unread],
+  ])('waits with the gate pending when the branch’s activity %s, and takes the head up once it can be read', async (_name, pushes, description) => {
     const { webhooks, github, gates, open } = bridge({ pushes });
 
     expect(await webhooks.pushUnheard(REPO, PULL)).toBe('waiting');
 
-    expect(gates).toEqual([
-      { sha: B, state: 'pending', description: '7195638 was pushed with no delivery, and who pushed it could not be read from GitHub; the gate sweep asks again' },
-    ]);
+    expect(gates).toEqual([{ sha: B, state: 'pending', description }]);
     expect(roundsOn(B)).toEqual([]);
     expect(of(HEAD_TAKEN_UP)).toEqual([]);
     expect(open).not.toHaveBeenCalled();
@@ -13339,8 +13360,8 @@ describe('a push no synchronize was delivered for, taken up by the gate sweep (#
     const { webhooks, reviewsOnB } = bridge();
     // The take-up's read is slow to come back, as a database's is: only the
     // lock keeps the second from reading before the first has recorded.
-    const answer = vi.mocked(db.lastEventAt).getMockImplementation()!;
-    vi.mocked(db.lastEventAt).mockImplementation(async (type, fields) => {
+    const answer = vi.mocked(db.listEventsOfTypeWith).getMockImplementation()!;
+    vi.mocked(db.listEventsOfTypeWith).mockImplementation(async (type, fields) => {
       const read = await answer(type, fields);
       if (type === HEAD_TAKEN_UP) await new Promise((resolve) => setTimeout(resolve, 20));
       return read;
@@ -13352,6 +13373,28 @@ describe('a push no synchronize was delivered for, taken up by the gate sweep (#
     expect(roundsOn(B)).toHaveLength(1);
     expect(of(HEAD_TAKEN_UP)).toHaveLength(1);
     expect(reviewsOnB()).toEqual([SECOND.id, SECURITY.id]);
+  });
+
+  it('takes up a push back to a head taken up before, as the sweep: A to B to A with the push to A lost', async () => {
+    const { webhooks, automation, github, open } = bridge({
+      pushes: async () => [
+        { before: B, after: A, actor: BUILDER.name, at: '2026-12-17T02:30:00Z' },
+        { before: A, after: B, actor: BUILDER.name, at: '2026-12-17T01:30:00Z' },
+      ],
+    });
+    await delivered(webhooks);
+    expect(roundsOn(B)).toHaveLength(1);
+    open.mockClear();
+    automation.dismissStaleApprovals.mockClear();
+
+    expect(await webhooks.pushUnheard(REPO, { ...PULL, head: { ...PULL.head, sha: A } })).toBe('taken-up');
+
+    expect(github.listBranchPushes).toHaveBeenCalled();
+    expect(roundsOn(A)).toHaveLength(2);
+    expect(of(HEAD_TAKEN_UP).at(-1)).toEqual({ subjectRef: SUBJECT, sha: A, before: B, by: 'gate-sweep' });
+    expect(automation.dismissStaleApprovals).toHaveBeenCalledTimes(1);
+    expect(open.mock.calls.map(([input]) => input.bot)).toEqual(expect.arrayContaining([SECOND.name, SECURITY.name]));
+    expect(await webhooks.pushUnheard(REPO, { ...PULL, head: { ...PULL.head, sha: A } })).toBe('none');
   });
 
   it('takes up nothing on a pull request with no round, or whose head already has one', async () => {

@@ -1055,13 +1055,18 @@ the bridge's log:
   and the head it leaves is taken up once it ends.
 - `<sha> was pushed with no delivery, and who pushed it could not be read from GitHub; the gate sweep asks again`,
   which is also the gate's description: the branch's repository activity
-  could not be read, or did not reach back to the last head taken up. The pull
-  request waits rather than be reviewed without knowing whether a reviewer
-  pushed. Check that the automation account can read the repository. Each
-  pass asks again.
+  could not be read, or named no pusher. The pull request waits rather than
+  be reviewed without knowing whether a reviewer pushed. Check that the
+  automation account can read the repository. Each pass asks again.
+- `<sha> was pushed with no delivery, and GitHub's activity does not reach back to <sha>; who pushed it could not be read`,
+  also the gate's description: the activity was read, but its pushes do not
+  lead from the last head taken up to the head. GitHub lists only the newest
+  hundred entries, so more pushes than that while deliveries were lost never
+  connect. Asking again does not help: a person checks who pushed, and a new
+  push whose delivery arrives takes the branch up from there.
 - `<sha> was already taken up; this push is not handled again`: a delivery,
-  or a redelivery, came for a head that was already handled. Nothing is
-  wrong.
+  or a redelivery, came for the head that was handled last. Nothing is
+  wrong. A push back to an earlier head is not this: it is handled again.
 
 ### A failed delivery was not sent again
 

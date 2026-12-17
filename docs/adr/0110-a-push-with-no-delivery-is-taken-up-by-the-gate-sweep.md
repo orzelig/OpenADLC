@@ -37,8 +37,10 @@ cannot choose. The commits' authors are typed by whoever commits.
 request's round lock (`firstRoundLock`, the same lock 0077's first round takes)
 in `takeUpPush`, held until the handling is done. Inside the lock:
 
-- A head that already has `review.head_taken_up {subjectRef, sha}` is not
-  handled again.
+- A push to the head that is already the last head taken up (below) is not
+  handled again. It is the newest record that counts, not any record of the
+  sha: a branch moved from A to B and back to A is a push to A again, and B's
+  round dismissed A's approvals, so it is handled like any other push.
 - Otherwise the handling runs as before. On any way out of it that does not
   throw, `review.head_taken_up {subjectRef, sha, before, by?}` is recorded,
   whatever the handling decided: approvals stand, stacked update, forbidden
@@ -48,7 +50,10 @@ in `takeUpPush`, held until the handling is done. Inside the lock:
 A delivery whose lock or reads fail goes on without them, as 0077's opening
 does. The sweep throws instead. A redelivered `synchronize` for a head that was
 already taken up now does nothing. Before, it recorded a second round, which
-moved where the seats' tasks counted from.
+moved where the seats' tasks counted from. A late redelivery of an older head's
+push, after a newer head was taken up, is handled again, as every
+`synchronize` was before: it errs to a round, and the sweep then takes up the
+real head from it.
 
 **The gate sweep synthesizes the `synchronize` that never came**
 (`Webhooks.pushUnheard`, wired through `Scheduler.useUnheardPushes`). It is
@@ -56,11 +61,11 @@ called for each pull request the sweep would settle, before `reviewStanding`:
 
 - **The last head taken up** is the sha on the newest of `review.round_opened`,
   `review.head_taken_up` and `conflict.resolved` (its `to`) for the pull
-  request.
+  request, by when each was recorded and then by row id.
   - With none recorded, there is nothing to take up: a first round is
     `reviewUnheard`'s.
-  - A head that has any of the three already counts as taken up. This covers
-    pull requests from before this change.
+  - A head that is the newest of the three already counts as taken up. This
+    covers pull requests from before this change.
 - **While a builder holds the pull request, the sweep waits.** That is a queued
   or running implement or patch task, or one paused within 0051's hold
   (`builderOn`). Nothing is read or written. Its pushes arrive as deliveries,
@@ -75,7 +80,10 @@ called for each pull request the sweep would settle, before `reviewStanding`:
   - The merge line's own update still passes through `pushedByLine`.
   - When the chain cannot be read, does not connect, or names no actor, the
     sweep sets `review-gate` pending on the head with "who pushed it could not
-    be read from GitHub" and asks again on its next pass.
+    be read" and asks again on its next pass. A chain that was read and does
+    not connect says "GitHub's activity does not reach back to" the last head
+    taken up: the activity lists only the newest hundred entries, and more
+    pushes than that wait until a person looks.
 - **`before` is the last head taken up**, not GitHub's previous head. With
   several pushes lost, the new diff is compared with the one the round's
   approvals are on. If GitHub no longer has that head, its fingerprint is

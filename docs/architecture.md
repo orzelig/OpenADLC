@@ -1527,7 +1527,9 @@ task's session, rather than waiting for the role's next task
   sweep's repair of a lost one both run under that lock, and whatever the
   push came to is recorded as `review.head_taken_up`. That means approvals
   standing, a round opened, a forbidden push, or a local-CI or conflict hold.
-  A redelivered push does nothing.
+  A redelivered push does nothing. Taken up means the newest head recorded,
+  not any head ever recorded, so a branch pushed back to an earlier head gets
+  its round again.
 - **A push no delivery brought is taken up by the gate sweep.** Before it
   settles a pull request, the sweep compares its head on GitHub with the last
   head taken up: the newest round, take-up or conflict resolution

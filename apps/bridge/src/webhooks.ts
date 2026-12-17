@@ -2528,6 +2528,15 @@ export class Webhooks {
    * `synchronize` used to record a second round on the head, which moved
    * where the seats' reviews counted from.
    *
+   * Taken up means the head is the newest the bridge handled (`newestHead`),
+   * not that it was ever handled: a branch moved A to B and back to A is a
+   * push to A again, whose approvals B's round dismissed. Keyed on the sha
+   * alone, that push was skipped by both its delivery and the sweep, and the
+   * gate waited on A with nobody asked, #442's failure again. A late
+   * redelivery of an older head's push is handled again, as every
+   * `synchronize` was before ADR 0110: it errs to a round, and the sweep then
+   * takes up the real head from it.
+   *
    * A delivery whose lock or reads fail goes on, as `openFirstRound`'s does:
    * a database that cannot be asked is no reason to leave a push unhandled.
    * The sweep's repair throws instead, and the next pass tries again.
@@ -2541,15 +2550,17 @@ export class Webhooks {
     handle: () => Promise<void>,
   ): Promise<boolean> {
     const subjectRef = `${repoName}#${prNumber}`;
-    const read = (fields: Record<string, string>): Promise<string | null> =>
-      unheard ? lastEventAt(HEAD_TAKEN_UP, fields) : lastEventAt(HEAD_TAKEN_UP, fields).catch(() => null);
+    const newest = (): Promise<string | null> => {
+      const read = this.newestHead(repoName, prNumber).then((head) => head?.sha ?? null);
+      return unheard ? read : read.catch(() => null);
+    };
     const payload = { subjectRef, sha, before, ...(unheard ? { by: 'gate-sweep' } : {}) };
     const record = (): Promise<unknown> =>
       unheard
         ? recordEvent({ source: 'platform', type: HEAD_TAKEN_UP, payload })
         : recordEvent({ source: 'platform', type: HEAD_TAKEN_UP, payload }).catch(() => undefined);
     const run = async (): Promise<boolean> => {
-      if (await read({ subjectRef, sha })) return false;
+      if ((await newest()) === sha) return false;
       await handle();
       await record();
       return true;
@@ -3926,24 +3937,33 @@ export class Webhooks {
   /**
    * The last head the bridge took up a push to, opened a round on, or saw a
    * conflict resolution pushed as: the head whose diff the round's approvals
-   * are on. Null when none was recorded, which is a first round, and
-   * `reviewUnheard`'s.
+   * are on, and the one a push to it is already taken up for (`takeUpPush`).
+   * `by` is the take-up's, when the newest is one. Null when none was
+   * recorded, which is a first round, and `reviewUnheard`'s.
+   *
+   * Newest by when it was recorded, then by the row's id: a push's round and
+   * its take-up are recorded in the same second, and the take-up, written
+   * last, is the newest. A late redelivery of an older head's push is
+   * recorded after the real head's, so that older head is the newest until
+   * the sweep takes the real one up again: a round more, never one fewer.
    */
-  private async lastTakenUp(repoName: string, prNumber: number): Promise<string | null> {
+  private async newestHead(repoName: string, prNumber: number): Promise<{ sha: string; by: string | null } | null> {
     const subjectRef = `${repoName}#${prNumber}`;
     const [rounds, taken, resolved] = await Promise.all([
       listEventsOfTypeWith(REVIEW_ROUND_OPENED, { subjectRef }),
       listEventsOfTypeWith(HEAD_TAKEN_UP, { subjectRef }),
       listEventsOfTypeWith(CONFLICT_RESOLVED, { repo: repoName, pr: prNumber }),
     ]);
+    const field = (payload: unknown, name: string): unknown => (payload as Record<string, unknown> | null)?.[name];
     const heads = [
-      ...rounds.map((row) => ({ at: row.at, sha: (row.payload as { sha?: unknown } | null)?.sha })),
-      ...taken.map((row) => ({ at: row.at, sha: (row.payload as { sha?: unknown } | null)?.sha })),
-      ...resolved.map((row) => ({ at: row.at, sha: (row.payload as { to?: unknown } | null)?.to })),
+      ...rounds.map((row) => ({ id: row.id, at: row.at, sha: field(row.payload, 'sha'), by: null })),
+      ...taken.map((row) => ({ id: row.id, at: row.at, sha: field(row.payload, 'sha'), by: field(row.payload, 'by') })),
+      ...resolved.map((row) => ({ id: row.id, at: row.at, sha: field(row.payload, 'to'), by: null })),
     ]
-      .filter((head): head is { at: string; sha: string } => typeof head.sha === 'string' && head.sha.length > 0)
-      .sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
-    return heads[0]?.sha ?? null;
+      .filter((head): head is { id: number; at: string; sha: string; by: unknown } => typeof head.sha === 'string' && head.sha.length > 0)
+      .sort((a, b) => Date.parse(b.at) - Date.parse(a.at) || b.id - a.id);
+    const head = heads[0];
+    return head ? { sha: head.sha, by: typeof head.by === 'string' ? head.by : null } : null;
   }
 
   /**
@@ -3987,17 +4007,12 @@ export class Webhooks {
     const subjectRef = `${repo.name}#${pull.number}`;
     const head = pull.head.sha;
     const short = head.slice(0, 7);
-    const known = await this.lastTakenUp(repo.name, pull.number);
     // An old round, or a lead-only resolution that records no round, from
-    // before heads were recorded as taken up, counts as one.
+    // before heads were recorded as taken up, counts as one when it is the
+    // newest. One on a head the branch has since left and come back to does
+    // not: the push back is a push like any other (`takeUpPush`).
+    const known = (await this.newestHead(repo.name, pull.number))?.sha ?? null;
     if (!known || known === head) return 'none';
-    if (
-      (await lastEventAt(HEAD_TAKEN_UP, { subjectRef, sha: head })) ||
-      (await lastEventAt(REVIEW_ROUND_OPENED, { subjectRef, sha: head })) ||
-      (await lastEventAt(CONFLICT_RESOLVED, { repo: repo.name, pr: pull.number, to: head }))
-    ) {
-      return 'none';
-    }
     // Its builder's pushes come as deliveries, and the head it leaves is
     // taken up once it ends.
     const builder = await builderOn(subjectRef, pull.head.ref, issueNumberFromBranch(pull.head.ref));
@@ -4010,12 +4025,19 @@ export class Webhooks {
 
     // Not knowing who pushed is not knowing that nobody barred did
     // (`checkAuthors` holds to the same).
-    const chain = await client
+    const read = await client
       .listBranchPushes(repo.fullName, pull.head.ref)
-      .then((pushes) => pushesBetween(pushes, known, head))
-      .catch(() => null);
+      .then((pushes) => ({ chain: pushesBetween(pushes, known, head), read: true }))
+      .catch(() => ({ chain: null, read: false }));
+    const chain = read.chain;
     if (!chain || chain.some((push) => !push.actor)) {
-      const words = `${short} was pushed with no delivery, and who pushed it could not be read from GitHub; the gate sweep asks again`;
+      // Read, and not reaching back: more pushes since the last head taken up
+      // than GitHub's activity lists (a hundred) asks again forever, so it is
+      // said as what it is, not as a read that failed.
+      const words =
+        read.read && !chain
+          ? `${short} was pushed with no delivery, and GitHub's activity does not reach back to ${known.slice(0, 7)}; who pushed it could not be read`
+          : `${short} was pushed with no delivery, and who pushed it could not be read from GitHub; the gate sweep asks again`;
       await this.automation.setReviewGate({ repoFullName: repo.fullName, prNumber: pull.number, sha: head, state: 'pending', description: words });
       this.sayOnce(subjectRef, words);
       return 'waiting';
@@ -4045,9 +4067,10 @@ export class Webhooks {
       } as WebhookPayload,
       { unheard: 'synchronize' },
     );
-    if (!(await lastEventAt(HEAD_TAKEN_UP, { subjectRef, sha: head }))) return 'none';
+    const now = await this.newestHead(repo.name, pull.number);
+    if (now?.sha !== head) return 'none';
     this.unheardSaid.delete(subjectRef);
-    if (await lastEventAt(HEAD_TAKEN_UP, { subjectRef, sha: head, by: 'gate-sweep' })) {
+    if (now.by === 'gate-sweep') {
       console.log(
         `[bridge] ${subjectRef}: ${short} was pushed with no synchronize delivery (last taken up ${known.slice(0, 7)}, pushed by ${pusher}); taken up as its push`,
       );
