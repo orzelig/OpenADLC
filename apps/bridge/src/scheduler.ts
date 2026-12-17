@@ -1,4 +1,4 @@
-import { attachments, audit, bots, costs, credentials, deployRuns, health, issues, lastEventAt, lastGithubDelivery, leases, mergeLines, pruneGithubDeliveries, recordEvent, repos, settings, spendingLimits, tasks, threads, type DeployRun } from '@openadlc/db';
+import { attachments, audit, bots, costs, credentials, deployRuns, health, issues, lastEventAt, leases, mergeLines, pruneGithubDeliveries, recordEvent, repos, settings, spendingLimits, tasks, threads, type DeployRun } from '@openadlc/db';
 import { claimWindowStart } from './attachment-routes.js';
 import { stoppedByTheBridge } from './bridge-stops.js';
 import { sweepDesignMemory } from './design-memory.js';
@@ -9,7 +9,7 @@ import type { UnlabeledIntake } from './unlabeled-intake.js';
 import { actsForOn } from './people.js';
 import { DEFAULT_PATH_POLICY, REVIEW_GATE_CHECK, actsFor, deliveryRulesFrom, envInt, type PathPolicy, type TaskKind, type TaskState, dedupeMarker, hasIgnoreLabel } from '@openadlc/shared';
 import { blockingOverlaps, type WorkInFlight } from '@openadlc/dispatcher';
-import { githubDidNotAnswer, type GitHubClient } from '@openadlc/github';
+import { githubDidNotAnswer, type GitHubClient, type RedeliveryPass, type RefusedRedelivery } from '@openadlc/github';
 import { ATTENTION_WINDOW_DAYS, GITHUB_RETRY_CLAIM_MS, githubRetry, triedAgain } from './attention.js';
 import { ALREADY_LANDED, alreadyLanded, subjectClosed, wasRefused } from './gates.js';
 import { crewApprovedHead, type HostCheckService } from './host-check-service.js';
@@ -624,6 +624,15 @@ function describeWaiting(waiting: readonly AwaitingDeploy[]): string {
 
 /** How far a redelivery pass reads past the last one, for GitHub's clock against the bridge's. */
 const REDELIVERY_SLACK_MS = 60_000;
+
+/** A delivery GitHub would not send again, as the log says it: which one, from when, and what GitHub answered. */
+export function refusedLine(refused: RefusedRedelivery): string {
+  const event = refused.action ? `${refused.event}.${refused.action}` : refused.event;
+  const at = `${refused.deliveredAt.slice(0, 16).replace('T', ' ')} UTC`;
+  const answer = refused.status === 0 ? 'no answer' : String(refused.status);
+  const message = refused.message.trim();
+  return `GitHub refused to redeliver ${event} delivery ${refused.id} from ${at}: ${answer}${message ? ` ${message}` : ''}; asked again at the next pass`;
+}
 
 /**
  * How many deploy tasks may fail or stop on one pull request before the sweep
@@ -1344,31 +1353,43 @@ export class Scheduler {
   /**
    * Has GitHub send again the app's deliveries since a time that never went
    * through (`redeliverFailedSince`), wired with the app's credentials in
-   * `main.ts`: the ids it redelivered, or null without app credentials.
+   * `main.ts`: what it asked for and what GitHub refused, or null without app
+   * credentials.
    */
-  private redeliver: ((since: number) => Promise<number[] | null>) | null = null;
-  /** When the last redelivery pass that read GitHub started; the next one reads back to it. */
+  private redeliver: ((since: number) => Promise<RedeliveryPass | null>) | null = null;
+  /**
+   * What the next redelivery pass reads back to: the start of the last pass
+   * that read GitHub, or the earliest delivery GitHub refused to send again
+   * in it. Null before any, and then the pass reads GitHub's whole three days.
+   */
   private redeliveredThrough: number | null = null;
   private redelivering: Promise<string | null> | null = null;
 
   /** Redelivers failed webhook deliveries when the bridge starts and on every reconcile (`main.ts`). */
-  useRedelivery(redeliver: (since: number) => Promise<number[] | null>): void {
+  useRedelivery(redeliver: (since: number) => Promise<RedeliveryPass | null>): void {
     this.redeliver = redeliver;
   }
 
   /**
    * Asks GitHub to send again what it could not deliver, and says how many it
-   * asked for, or null when there was nothing to say. GitHub does not retry a
-   * failed delivery by itself, so a gate answered on GitHub while the bridge
-   * was down was lost, and its task waited for good.
+   * asked for and each one GitHub refused, or null when there was nothing to
+   * say. GitHub does not retry a failed delivery by itself, so a gate
+   * answered on GitHub while the bridge was down was lost, and its task
+   * waited for good.
    *
-   * Reads back to the start of the last pass that read GitHub, or, before
-   * any, to the last delivery the bridge took; a pass that failed moves
-   * nothing, so the next one reads its stretch again. A minute's slack for
-   * GitHub's clock against this one.
+   * Reads back to the start of the last pass that read GitHub, with a
+   * minute's slack for GitHub's clock against this one; a pass that failed
+   * moves nothing, so the next one reads its stretch again. A delivery GitHub
+   * refused to send again holds the window at it, so the next pass asks
+   * again: moved past it, as it was, a refusal was never asked about again.
+   *
+   * The first pass after a start, and one after a repoint, read GitHub's
+   * whole three days. Read back only to the last delivery the bridge took,
+   * the first pass missed every failure older than one delivery that went
+   * through, which is what a repoint followed by a restart leaves.
    *
    * `afterRepoint` is for a pass asked for once the app's hook points at a new
-   * tunnel (`main.ts`): one already going began before that, and what it had
+   * address (`main.ts`): one already going began before that, and what it had
    * GitHub send again went to the dead address, so this runs after it rather
    * than joining it.
    */
@@ -1381,12 +1402,16 @@ export class Scheduler {
     const redeliver = this.redeliver;
     const pass = (async (): Promise<string | null> => {
       try {
-        const heard = this.redeliveredThrough ?? Date.parse((await lastGithubDelivery().catch(() => null))?.at ?? '');
-        const since = Number.isNaN(heard) ? 0 : heard - REDELIVERY_SLACK_MS;
-        const ids = await redeliver(since);
-        if (ids === null) return null;
-        this.redeliveredThrough = now;
-        return ids.length > 0 ? `redelivered ${ids.length} webhook deliver${ids.length === 1 ? 'y' : 'ies'} GitHub recorded as failed` : null;
+        const since = this.redeliveredThrough === null || options.afterRepoint ? 0 : this.redeliveredThrough - REDELIVERY_SLACK_MS;
+        const result = await redeliver(since);
+        if (result === null) return null;
+        const earliestRefused = Math.min(...result.refused.map((refused) => Date.parse(refused.deliveredAt)).filter((at) => !Number.isNaN(at)));
+        this.redeliveredThrough = Math.min(now, earliestRefused);
+        const lines: string[] = [];
+        const count = result.asked.length;
+        if (count > 0) lines.push(`redelivered ${count} webhook deliver${count === 1 ? 'y' : 'ies'} GitHub recorded as failed`);
+        lines.push(...result.refused.map(refusedLine));
+        return lines.length > 0 ? lines.join('; ') : null;
       } catch (error) {
         return `could not redeliver the webhook deliveries GitHub recorded as failed: ${error instanceof Error ? error.message : error}`;
       }

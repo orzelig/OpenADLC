@@ -127,9 +127,28 @@ export const REDELIVERY_WINDOW_MS = 3 * 24 * 60 * 60 * 1000;
 /**
  * How many times one delivery is redelivered before it is left alone: one the
  * bridge keeps answering with a 500 would otherwise be sent again on every
- * reconcile for three days.
+ * reconcile for three days. Only redeliveries the bridge answered count
+ * (`unreached`): while a tunnel was down for two days, every reconcile's ask
+ * went to the dead address and got a 502, and by the restart each failed
+ * delivery had used up its three without reaching the bridge once.
  */
 export const MAX_REDELIVERIES = 3;
+
+/**
+ * A delivery that never reached the bridge: no answer at all, or a proxy's
+ * error in its place — Cloudflare's 502 or 530 for a tunnel whose address is
+ * dead, the gateway's 502 for a bridge that did not answer. A 500 or a 4xx
+ * is the bridge itself answering, which says the way to it works: the webhook
+ * route answers no more than 500 for a failure of its own (`internal-api.ts`).
+ */
+export function unreached(statusCode: number): boolean {
+  return statusCode === 0 || statusCode >= 502;
+}
+
+/** A delivery that did not go through and may on another try: no answer, or a 5xx. A 4xx fails the same way every time. */
+export function deliveryFailed(statusCode: number): boolean {
+  return statusCode === 0 || statusCode >= 500;
+}
 
 /** How many pages of deliveries one pass reads at most: ten thousand deliveries. */
 const DELIVERY_PAGES = 100;
@@ -137,6 +156,8 @@ const DELIVERY_PAGES = 100;
 interface RawDelivery {
   id: number;
   guid: string;
+  event: string;
+  action: string | null;
   statusCode: number;
   deliveredAt: number;
   redelivery: boolean;
@@ -151,15 +172,38 @@ function asRawDelivery(raw: unknown): RawDelivery | null {
   return {
     id: entry.id,
     guid: entry.guid,
+    event: typeof entry.event === 'string' ? entry.event : 'unknown',
+    action: typeof entry.action === 'string' ? entry.action : null,
     statusCode: typeof entry.status_code === 'number' ? entry.status_code : 0,
     deliveredAt,
     redelivery: entry.redelivery === true,
   };
 }
 
+/** A delivery GitHub would not send again when asked, named so the log can say which. */
+export interface RefusedRedelivery {
+  /** The attempt that was asked for again. */
+  id: number;
+  guid: string;
+  event: string;
+  action: string | null;
+  /** When that attempt was made, ISO. */
+  deliveredAt: string;
+  /** GitHub's HTTP status for the ask, or 0 when it gave no answer. */
+  status: number;
+  /** What it said, cut to 200 characters. */
+  message: string;
+}
+
+/** What one pass asked GitHub to send again, and what GitHub would not. */
+export interface RedeliveryPass {
+  asked: number[];
+  refused: RefusedRedelivery[];
+}
+
 /**
  * Has GitHub send again every delivery since `since` that never went through,
- * and returns the ids it asked to redeliver.
+ * and says which it asked for and which GitHub refused.
  *
  * GitHub does not retry a failed delivery by itself. A person's answer to a
  * gate, commented on GitHub while the bridge was restarting, its tunnel down
@@ -171,15 +215,18 @@ function asRawDelivery(raw: unknown): RawDelivery | null {
  * failed with no answer (status 0) or a 5xx. A 4xx, such as a 401 for a
  * signature that does not match, fails the same way every time, and the
  * webhook health check reports it. Nothing older than GitHub's three-day
- * window is looked at, and a delivery redelivered `MAX_REDELIVERIES` times
- * is left alone.
+ * window is looked at, and a delivery the bridge has answered
+ * `MAX_REDELIVERIES` redeliveries of is left alone.
+ *
+ * An ask GitHub refuses is returned in `refused`, never dropped. A listing
+ * that fails still throws.
  */
 export async function redeliverFailedSince(
   api: AppApi,
   credentials: AppCredentials,
   since: number,
   now = Date.now(),
-): Promise<number[]> {
+): Promise<RedeliveryPass> {
   const token = appJwt(credentials, now);
   const floor = Math.max(since, now - REDELIVERY_WINDOW_MS);
   const byGuid = new Map<string, RawDelivery[]>();
@@ -202,22 +249,33 @@ export async function redeliverFailedSince(
     path = reachedFloor || listed.length === 0 ? null : read.next;
   }
 
-  const redelivered: number[] = [];
+  const pass: RedeliveryPass = { asked: [], refused: [] };
   for (const attempts of byGuid.values()) {
-    if (!attempts.every((attempt) => attempt.statusCode === 0 || attempt.statusCode >= 500)) continue;
-    if (attempts.filter((attempt) => attempt.redelivery).length >= MAX_REDELIVERIES) continue;
+    if (!attempts.every((attempt) => deliveryFailed(attempt.statusCode))) continue;
+    const answered = attempts.filter((attempt) => attempt.redelivery && !unreached(attempt.statusCode));
+    if (answered.length >= MAX_REDELIVERIES) continue;
     const newest = attempts[0];
     if (!newest) continue;
     // One that GitHub will not send again (gone past its window since it was
-    // listed) does not stop the rest.
+    // listed) does not stop the rest, and is said: swallowed, the caller moved
+    // its window past it and nothing ever asked for it again.
     try {
       await api.request('POST', `/app/hook/deliveries/${newest.id}/attempts`, token);
-      redelivered.push(newest.id);
-    } catch {
-      continue;
+      pass.asked.push(newest.id);
+    } catch (error) {
+      const status = (error as { status?: unknown } | null)?.status;
+      pass.refused.push({
+        id: newest.id,
+        guid: newest.guid,
+        event: newest.event,
+        action: newest.action,
+        deliveredAt: new Date(newest.deliveredAt).toISOString(),
+        status: typeof status === 'number' ? status : 0,
+        message: (error instanceof Error ? error.message : String(error)).slice(0, 200),
+      });
     }
   }
-  return redelivered;
+  return pass;
 }
 
 /**

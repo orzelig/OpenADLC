@@ -6,6 +6,8 @@ import {
   appJwt,
   appPrivateKeyRef,
   deliverableUrl,
+  deliveryFailed,
+  unreached,
   getSecretStore,
   lastAppWebhookDelivery,
   readAppWebhook,
@@ -75,15 +77,11 @@ export type Hearing = 'heard' | 'never' | 'silent' | 'unknown';
 export const NOT_SENDING = 'GitHub is not sending events to OpenADLC. Open the app’s settings and turn on Active under Webhook';
 
 /**
- * A delivery that never reached the bridge: no answer at all, or a proxy's
- * error in its place — Cloudflare's 502 or 530 for a tunnel whose address is
- * dead, the gateway's 502 for a bridge that did not answer. A 500 or a 4xx
- * is the bridge itself answering, which says the way to it works: the webhook
- * route answers no more than 500 for a failure of its own (`internal-api.ts`).
+ * A delivery that never reached the bridge (`unreached` in
+ * `@openadlc/github`): one rule for this status and for which redeliveries
+ * count toward the redelivery cap, so the two cannot drift apart.
  */
-export function unreached(statusCode: number): boolean {
-  return statusCode === 0 || statusCode >= 502;
-}
+export { unreached };
 
 /**
  * Whether the bridge's last delivery came before this tunnel started, so
@@ -265,6 +263,15 @@ export interface WebhookStatus {
    * every delivery got a 502, and this said GitHub delivered here.
    */
   unreached: AppHookDelivery | null;
+  /**
+   * GitHub's newest delivery, when it failed — no answer or a 5xx — and it is
+   * not `unreached` at the address GitHub has now: one that failed before the
+   * last repoint or start, or one the bridge answered with a 500. A later
+   * attempt or delivery replaces it as the newest. A push that got a 502
+   * while the tunnel was down was never sent again, and the webhook check
+   * was green because the address worked.
+   */
+  stranded: AppHookDelivery | null;
   /** The last time the watch replaced a quick tunnel that had stopped reaching the bridge, or null. */
   revived: TunnelRevival | null;
   /** What the watch knows and will do, so a card says that and not what it would do in general. */
@@ -549,12 +556,14 @@ export class WebhookSetup {
     // GitHub listing a delivery is not GitHub delivering here when its newest
     // one never arrived: the page said ready through a dead tunnel.
     const ready = configured && hearing === 'heard' && !unreachedHere;
+    const stranded = input.lastDelivery && !unreachedHere && deliveryFailed(input.lastDelivery.statusCode) ? input.lastDelivery : null;
 
     return {
       ready,
       configured,
       hearing,
       unreached: unreachedHere,
+      stranded,
       revived: this.revived,
       watch: this.watchState(input),
       unheard: input.unheard,
@@ -649,16 +658,49 @@ export class WebhookSetup {
    */
   configure(input: { mode: SetupMode; url?: string }): Promise<WebhookStatus> {
     this.generation += 1;
-    return this.exclusive(() => this.point(input));
+    return this.exclusive(() => this.point(input, undefined, () => this.pointed()));
+  }
+
+  /** What runs once a person's Configure has pointed the app's hook at a new address (`useAfterPoint`). */
+  private afterPoint: (() => Promise<string | null>) | null = null;
+
+  /**
+   * Has `configure()` run `then` once it has written the hook, without
+   * waiting on it, and log what it says. `main.ts` gives it the redelivery
+   * pass: only the watch's revive ran one, so what failed while the old
+   * address was dead waited up to a quarter hour for the next reconcile
+   * after a person repointed the app from the step. The start-up resume
+   * needs none: the start's own pass follows it.
+   */
+  useAfterPoint(then: () => Promise<string | null>): void {
+    this.afterPoint = then;
+  }
+
+  private pointed(): void {
+    const then = this.afterPoint;
+    if (!then) return;
+    void Promise.resolve()
+      .then(then)
+      .then(
+        (line) => {
+          if (line) console.log(`[bridge] ${line}`);
+        },
+        (error: unknown) => console.warn(`[bridge] could not redeliver after pointing the webhook: ${error instanceof Error ? error.message : error}`),
+      );
   }
 
   /**
    * `configure`, for what already holds the turn: the start-up resume and the
    * watch's revive. `still` is the revive asking, after each wait, whether it
    * was overtaken; when it was, the tunnel it raised is stopped and nothing
-   * after is done.
+   * after is done. `written` runs once GitHub has taken the new address and the
+   * secret is stored.
    */
-  private async point(input: { mode: SetupMode; url?: string }, still: () => boolean = () => true): Promise<WebhookStatus> {
+  private async point(
+    input: { mode: SetupMode; url?: string },
+    still: () => boolean = () => true,
+    written: () => void = () => undefined,
+  ): Promise<WebhookStatus> {
     const overtaken = (): void => {
       if (still()) return;
       if (input.mode === 'tunnel') this.keeper.stop();
@@ -693,6 +735,9 @@ export class WebhookSetup {
     await settings.setSettings({ publicUrl, webhookMode: input.mode }, 'openadlc');
     await storeWebhookSecret(secret, 'openadlc');
     this.ours = input.mode === 'tunnel' ? publicUrl : null;
+    // After the secret is stored: a first setup's new secret signs what
+    // GitHub sends again, and the bridge refused it with a 401 before.
+    if (github) written();
 
     // Without the app key this is the fallback: the values are stored and
     // correct, and the app's own settings page is the one thing left to do by

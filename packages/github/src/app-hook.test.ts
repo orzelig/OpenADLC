@@ -236,12 +236,16 @@ describe('sending again what GitHub could not deliver', () => {
   const NOW = Date.parse('2026-10-04T12:00:00Z');
   const at = (minutesAgo: number) => new Date(NOW - minutesAgo * 60_000).toISOString();
 
-  function deliveries(pages: Record<string, unknown>[][]) {
+  function deliveries(pages: Record<string, unknown>[][], refuse: Record<number, Error> = {}) {
     const posted: string[] = [];
     const read: string[] = [];
     const api: AppApi = {
       request: async <T>(method: string, path: string): Promise<T> => {
-        if (method === 'POST') posted.push(path);
+        if (method === 'POST') {
+          posted.push(path);
+          const id = Number(/deliveries\/(\d+)\/attempts/.exec(path)?.[1]);
+          if (refuse[id]) throw refuse[id];
+        }
         return {} as T;
       },
       page: async <T>(path: string): Promise<{ items: T; next: string | null }> => {
@@ -273,7 +277,7 @@ describe('sending again what GitHub could not deliver', () => {
       ],
     ]);
 
-    expect(await redeliverFailedSince(api, CREDENTIALS, NOW - 60 * 60_000, NOW)).toEqual([3, 2]);
+    expect(await redeliverFailedSince(api, CREDENTIALS, NOW - 60 * 60_000, NOW)).toEqual({ asked: [3, 2], refused: [] });
     expect(posted).toEqual(['/app/hook/deliveries/3/attempts', '/app/hook/deliveries/2/attempts']);
   });
 
@@ -285,7 +289,7 @@ describe('sending again what GitHub could not deliver', () => {
       [delivery(0, 'guid-e', 502, 100)],
     ]);
 
-    expect(await redeliverFailedSince(api, CREDENTIALS, NOW - 60 * 60_000, NOW)).toEqual([3, 2]);
+    expect(await redeliverFailedSince(api, CREDENTIALS, NOW - 60 * 60_000, NOW)).toEqual({ asked: [3, 2], refused: [] });
     expect(read).toEqual(['/app/hook/deliveries?per_page=100', '/app/hook/deliveries?per_page=100&cursor=c1']);
     expect(posted).not.toContain('/app/hook/deliveries/1/attempts');
   });
@@ -294,7 +298,7 @@ describe('sending again what GitHub could not deliver', () => {
     const { redeliverFailedSince } = await import('./app-hook.js');
     const { api, posted } = deliveries([[delivery(2, 'guid-new', 502, 60), delivery(1, 'guid-old', 502, 3 * 24 * 60 + 5)]]);
 
-    expect(await redeliverFailedSince(api, CREDENTIALS, 0, NOW)).toEqual([2]);
+    expect(await redeliverFailedSince(api, CREDENTIALS, 0, NOW)).toEqual({ asked: [2], refused: [] });
     expect(posted).toEqual(['/app/hook/deliveries/2/attempts']);
   });
 
@@ -309,7 +313,74 @@ describe('sending again what GitHub could not deliver', () => {
       ],
     ]);
 
-    expect(await redeliverFailedSince(api, CREDENTIALS, NOW - 60 * 60_000, NOW)).toEqual([]);
+    expect(await redeliverFailedSince(api, CREDENTIALS, NOW - 60 * 60_000, NOW)).toEqual({ asked: [], refused: [] });
     expect(posted).toEqual([]);
+  });
+
+  it('still asks for one whose redeliveries all went to a dead address, since none reached the bridge', async () => {
+    // A tunnel down for two days: every reconcile's ask went to the dead
+    // address and got a 502, and at the restart each failed delivery had
+    // used up the cap without the bridge answering once.
+    const { redeliverFailedSince } = await import('./app-hook.js');
+    const { api, posted } = deliveries([
+      [
+        delivery(8, 'guid-dead', 502, 1, true),
+        delivery(7, 'guid-dead', 0, 2, true),
+        delivery(6, 'guid-dead', 530, 3, true),
+        delivery(5, 'guid-dead', 502, 4),
+      ],
+    ]);
+
+    expect(await redeliverFailedSince(api, CREDENTIALS, NOW - 60 * 60_000, NOW)).toEqual({ asked: [8], refused: [] });
+    expect(posted).toEqual(['/app/hook/deliveries/8/attempts']);
+  });
+
+  it('says which delivery GitHub refused to send again, with its status, and still asks for the rest', async () => {
+    const { redeliverFailedSince } = await import('./app-hook.js');
+    const { GitHubApiError } = await import('./client.js');
+    const { api, posted } = deliveries(
+      [
+        [
+          { ...delivery(3, 'guid-push', 502, 3), event: 'push', action: null },
+          { ...delivery(2, 'guid-comment', 502, 4), action: 'created' },
+        ],
+      ],
+      { 3: new GitHubApiError(422, '/app/hook/deliveries/3/attempts', 'Validation Failed') },
+    );
+
+    const pass = await redeliverFailedSince(api, CREDENTIALS, NOW - 60 * 60_000, NOW);
+
+    expect(posted).toEqual(['/app/hook/deliveries/3/attempts', '/app/hook/deliveries/2/attempts']);
+    expect(pass.asked).toEqual([2]);
+    expect(pass.refused).toEqual([
+      {
+        id: 3,
+        guid: 'guid-push',
+        event: 'push',
+        action: null,
+        deliveredAt: at(3),
+        status: 422,
+        message: '/app/hook/deliveries/3/attempts → 422: Validation Failed',
+      },
+    ]);
+  });
+
+  it('calls an ask that got no answer a refusal with status 0', async () => {
+    const { redeliverFailedSince } = await import('./app-hook.js');
+    const { api } = deliveries([[delivery(1, 'guid-a', 0, 3)]], { 1: new Error('fetch failed') });
+
+    const pass = await redeliverFailedSince(api, CREDENTIALS, NOW - 60 * 60_000, NOW);
+    expect(pass.refused.map((refused) => [refused.id, refused.status, refused.message])).toEqual([[1, 0, 'fetch failed']]);
+  });
+
+  it('throws when the list cannot be read, so the caller moves nothing', async () => {
+    const { redeliverFailedSince } = await import('./app-hook.js');
+    const api: AppApi = {
+      request: async () => ({}) as never,
+      page: async () => {
+        throw new Error('GitHub answered 503');
+      },
+    };
+    await expect(redeliverFailedSince(api, CREDENTIALS, 0, NOW)).rejects.toThrow('GitHub answered 503');
   });
 });
