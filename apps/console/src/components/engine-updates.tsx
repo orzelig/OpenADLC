@@ -25,7 +25,7 @@ import { modelName } from '@/lib/model-onboarding';
 export type EngineVersions = Record<string, string | null | undefined>;
 
 export interface EngineUpdateCheck {
-  kind: 'cli' | 'model';
+  kind: 'cli' | 'command' | 'model';
   state: 'passed' | 'failed' | 'skipped';
   detail: string;
   cli?: string;

@@ -102,8 +102,13 @@ export type EngineVersions = Partial<Record<string, string | null>>;
 
 /** One thing a candidate was asked to prove before it could be swapped in. */
 export interface EngineUpdateCheck {
-  /** `cli`: the command is on a session's PATH and is the version built. `model`: one real call. */
-  kind: 'cli' | 'model';
+  /**
+   * `cli`: the command is on a session's PATH and is the version built.
+   * `command`: one allowed command run through an engine's own adapter and
+   * approval, against a stand-in model (`cli` is the engine, `bots` the seats
+   * it stands for). `model`: one real call.
+   */
+  kind: 'cli' | 'command' | 'model';
   state: 'passed' | 'failed' | 'skipped';
   /** What was found, or why it failed or was skipped, in words a person reads. Never a credential. */
   detail: string;
