@@ -1,4 +1,4 @@
-import { resolutionCheckBrief, type ConflictRounds } from './conflict-round.js';
+import { CONFLICT_RESOLVED, resolutionCheckBrief, type ConflictRounds } from './conflict-round.js';
 import { builderOfBranch, type Stacking } from './stacking.js';
 import {
   audit,
@@ -84,7 +84,7 @@ import { workflowFile, type DeployPipeline, type RevertOutcome } from './deploy-
 import { crewApprovedHead, type HostCheckService } from './host-check-service.js';
 import { releaseOf, type GitHubRelease } from './release-shipping.js';
 import type { DeliveryKnowledge } from './delivery-rules.js';
-import { askPeopleAgain, awaitPeople, BotBusyError, BuilderWorkingError, crewReviewsOn, REVERT_BRANCH_PREFIX, REVIEW_START_REFUSED, reviewStartLock, SubjectClosedError, type TaskService } from './task-service.js';
+import { askPeopleAgain, awaitPeople, BotBusyError, BuilderWorkingError, builderOn, builderWorkingWords, crewReviewsOn, REVERT_BRANCH_PREFIX, REVIEW_START_REFUSED, reviewStartLock, SubjectClosedError, type TaskService } from './task-service.js';
 import { CI_APP, FORBIDDEN_PUSH, ciKeysChanged, contentChanged, fastPathOf, forbiddenPushGate, pullAuthorOf, reviewSample } from './automation.js';
 import { continuesBranch } from './build-left.js';
 import { readReviewSeatSwitches, seatsNotAsked } from './review-seat-switch.js';
@@ -276,6 +276,34 @@ export function firstRoundLock(repoName: string, prNumber: number): string {
 
 /** Audited when reconcile opened a round whose `opened` delivery never came. */
 export const REVIEW_OPENED_UNHEARD = 'review.opened_unheard';
+
+/**
+ * A head the bridge has handled a push to, as `synchronize` does, whatever it
+ * decided — the approvals stand, a round opened, held — by its delivery or by
+ * the gate sweep (`{ subjectRef, sha, before, by? }`, ADR 0110).
+ */
+export const HEAD_TAKEN_UP = 'review.head_taken_up';
+
+/** Audited when the gate sweep took up a head whose `synchronize` delivery never came. */
+export const REVIEW_PUSH_UNHEARD = 'review.push_unheard';
+
+/**
+ * The pushes that led from `known` to `head`, newest first, read back from a
+ * branch's activity (`listBranchPushes`): each push's `before` is the head
+ * the one before it left. Null when they do not connect — the head is not in
+ * the list, or the walk does not reach `known` within it.
+ */
+export function pushesBetween<P extends { before: string; after: string }>(pushes: readonly P[], known: string, head: string): P[] | null {
+  const chain: P[] = [];
+  let at = head;
+  while (at !== known) {
+    const push = pushes.find((entry) => entry.after === at && !chain.includes(entry));
+    if (!push) return null;
+    chain.push(push);
+    at = push.before;
+  }
+  return chain.length > 0 ? chain : null;
+}
 
 /**
  * The bridge's event loop. Handlers re-derive what should be true from the
@@ -2487,11 +2515,66 @@ export class Webhooks {
   }
 
   /**
-   * `unheard` marks an `opened` delivery reconcile built for one GitHub never
-   * delivered (`reviewUnheard`). An option and not a payload field, so no
-   * delivery can claim to be one.
+   * Handles a push to a head once, by its `synchronize` delivery or by the
+   * gate sweep's repair of one never delivered (`pushUnheard`), under the
+   * pull request's round lock held until the handling is done, so the two
+   * handle it once between them however they interleave (ADR 0110). True
+   * when this call handled it.
+   *
+   * Whatever the handling decided — the approvals stand, a round opened, the
+   * push forbidden, held for its local CI or a conflict — the head is
+   * recorded as taken up (`HEAD_TAKEN_UP`) once it returns. One that threw
+   * is not, so the gate sweep takes it up on its next pass. A redelivered
+   * `synchronize` used to record a second round on the head, which moved
+   * where the seats' reviews counted from.
+   *
+   * A delivery whose lock or reads fail goes on, as `openFirstRound`'s does:
+   * a database that cannot be asked is no reason to leave a push unhandled.
+   * The sweep's repair throws instead, and the next pass tries again.
    */
-  private async onPullRequest(payload: WebhookPayload, options: { unheard?: boolean } = {}): Promise<void> {
+  private async takeUpPush(
+    repoName: string,
+    prNumber: number,
+    sha: string,
+    before: string,
+    unheard: boolean,
+    handle: () => Promise<void>,
+  ): Promise<boolean> {
+    const subjectRef = `${repoName}#${prNumber}`;
+    const read = (fields: Record<string, string>): Promise<string | null> =>
+      unheard ? lastEventAt(HEAD_TAKEN_UP, fields) : lastEventAt(HEAD_TAKEN_UP, fields).catch(() => null);
+    const payload = { subjectRef, sha, before, ...(unheard ? { by: 'gate-sweep' } : {}) };
+    const record = (): Promise<unknown> =>
+      unheard
+        ? recordEvent({ source: 'platform', type: HEAD_TAKEN_UP, payload })
+        : recordEvent({ source: 'platform', type: HEAD_TAKEN_UP, payload }).catch(() => undefined);
+    const run = async (): Promise<boolean> => {
+      if (await read({ subjectRef, sha })) return false;
+      await handle();
+      await record();
+      return true;
+    };
+    if (unheard) return withAdvisoryLock(firstRoundLock(repoName, prNumber), run);
+    // `ran`: the lock was taken and the handling itself threw, which is the
+    // delivery's error to fail with; run again, it would handle it twice.
+    let ran = false;
+    return withAdvisoryLock(firstRoundLock(repoName, prNumber), () => {
+      ran = true;
+      return run();
+    }).catch((error: unknown) => {
+      if (ran) throw error;
+      console.warn(`[bridge] ${subjectRef}: its push of ${sha.slice(0, 7)} is handled without its lock: ${error instanceof Error ? error.message : error}`);
+      return run();
+    });
+  }
+
+  /**
+   * `unheard` marks a delivery the bridge built for one GitHub never sent:
+   * an `opened` reconcile built (`reviewUnheard`), or a `synchronize` the
+   * gate sweep built (`pushUnheard`). An option and not a payload field, so
+   * no delivery can claim to be one.
+   */
+  private async onPullRequest(payload: WebhookPayload, options: { unheard?: 'opened' | 'synchronize' } = {}): Promise<void> {
     const pr = payload.pull_request;
     const repoName = payload.repository?.name;
     const repoFullName = payload.repository?.full_name;
@@ -2731,129 +2814,168 @@ export class Webhooks {
       return;
     }
 
-    // A push is not on its own a reason to review again. GitHub's "dismiss stale
-    // reviews on push" is off by design, because the merge line merges the base
-    // into a branch before landing it — which moves the head and changes nothing
-    // about the work. So the question is whether the *diff against the base*
-    // moved, and only that dismisses an approval and asks for another round.
+    if (payload.action === 'synchronize') {
+      // Handled once, whether its delivery or the gate sweep's repair of a
+      // lost one comes first (ADR 0110).
+      const before = String((payload as { before?: unknown }).before ?? '');
+      const handled = await this.takeUpPush(repo.name, pr.number, pr.head.sha, before, options.unheard === 'synchronize', () =>
+        this.onPush(payload, repo, repoFullName, pr, forIssue, before),
+      );
+      if (!handled) console.log(`[bridge] ${repo.name}#${pr.number}: ${pr.head.sha.slice(0, 7)} was already taken up; this push is not handled again`);
+      return;
+    }
+    await this.roundFor(payload, repo, repoFullName, pr, forIssue, { resolution: null, lineUpdate: false, roundPush: false }, options);
+  }
+
+  /**
+   * What a push to an open pull request does, once (`takeUpPush`).
+   *
+   * A push is not on its own a reason to review again. GitHub's "dismiss stale
+   * reviews on push" is off by design, because the merge line merges the base
+   * into a branch before landing it — which moves the head and changes nothing
+   * about the work. So the question is whether the *diff against the base*
+   * moved, and only that dismisses an approval and asks for another round.
+   */
+  private async onPush(
+    payload: WebhookPayload,
+    repo: RepoRow,
+    repoFullName: string,
+    pr: NonNullable<WebhookPayload['pull_request']>,
+    forIssue: number | null,
+    before: string,
+  ): Promise<void> {
     // A conflict resolution the lead re-checks alone, when this push is one.
     let resolution: { before: string; files: string[]; at: string } | null = null;
     // Whether this push is the merge line's update from the base.
     let lineUpdate = false;
     // Whether this push is a conflict resolution round's, whichever review it gets.
     let roundPush = false;
-    if (payload.action === 'synchronize') {
-      // A new head the crew has not approved: the old head's host check is
-      // for code that will not land. One with the same diff carries its pass
-      // once the approvals count on it (`HostCheckService.request`).
-      await this.hostChecks?.cancel(repo, pr.number, `a newer head, ${pr.head.sha.slice(0, 7)}, was pushed, so this run was stopped`).catch(() => undefined);
-      const before = String((payload as { before?: unknown }).before ?? '');
-      const client = await asAutomation(this.automation['actors'], this.config);
-      const base = pr.base?.ref ?? repo.defaultBranch ?? 'main';
+    // A new head the crew has not approved: the old head's host check is
+    // for code that will not land. One with the same diff carries its pass
+    // once the approvals count on it (`HostCheckService.request`).
+    await this.hostChecks?.cancel(repo, pr.number, `a newer head, ${pr.head.sha.slice(0, 7)}, was pushed, so this run was stopped`).catch(() => undefined);
+    const client = await asAutomation(this.automation['actors'], this.config);
+    const base = pr.base?.ref ?? repo.defaultBranch ?? 'main';
 
-      const wasProposing = before && client ? await client.diffFingerprint(repoFullName, base, before) : null;
-      const isProposing = client ? await client.diffFingerprint(repoFullName, base, pr.head.sha) : null;
-      const changed = contentChanged(wasProposing, isProposing);
-      // A push while a conflict resolution round is open goes to the round
-      // even when the diff fingerprints the same, so the lead re-checks every
-      // resolution rather than letting the approvals stand on it.
-      const resolving = this.conflicts ? await this.conflicts.resolving(repo.name, pr.number).catch(() => false) : false;
-      // What the pull request changes now, read once for the two pushes below.
-      const prFiles =
-        (changed || resolving) && client && (this.conflicts || this.stacks) ? await client.listPullFilesAsNamed(repoFullName, pr.number).catch(() => null) : null;
-      // A push that resolves a conflict the merge line found is the round's to
-      // classify, and it is asked before the stacking rule: a stacked pull
-      // request whose update conflicted is resolved from the very head the
-      // line noted, and that push gets the round's re-review, never the line's
-      // kept approvals. In files many changes add to, the other seats'
-      // approvals stand and the lead re-checks only the resolution, below
-      // (`conflict-round.ts`); the merge waits for the lead's approval of it.
-      const round =
-        (changed || resolving) && this.conflicts && prFiles
-          ? await this.conflicts
-              .pushed({ repoName: repo.name, repoFullName, prNumber: pr.number, before, after: pr.head.sha, baseRef: base, prFiles })
-              .catch(() => null)
-          : null;
-      if (round?.review === 'lead-only') resolution = { before, files: round.files, at: round.at };
-      roundPush = Boolean(round);
-      // With no round open: the merge commit the line made to bring a stacked
-      // pull request up to date once what it was built on merged, matched by
-      // its SHA. Its diff lost only that work, which was reviewed and landed
-      // (`stacking.ts`).
-      const stackUpdate =
-        changed && !round && prFiles && this.stacks
-          ? await this.stacks.pushed({ repoName: repo.name, prNumber: pr.number, before, after: pr.head.sha, prFiles }).catch(() => false)
-          : false;
-      // The update made before a stacked pull request's first round held that
-      // round back for its own push (`updatedFirst`), so that push opens it,
-      // even when the merge left the diff as it was: let stand, the pull
-      // request had no round at all. A record that cannot be read is no such
-      // update, and the push is read as any other.
-      const opensRound =
-        !changed && !resolving && this.stacks
-          ? await this.stacks.opensRound({ repoName: repo.name, prNumber: pr.number, before, after: pr.head.sha }).catch(() => false)
-          : false;
+    const wasProposing = before && client ? await client.diffFingerprint(repoFullName, base, before) : null;
+    const isProposing = client ? await client.diffFingerprint(repoFullName, base, pr.head.sha) : null;
+    const changed = contentChanged(wasProposing, isProposing);
+    // A push while a conflict resolution round is open goes to the round
+    // even when the diff fingerprints the same, so the lead re-checks every
+    // resolution rather than letting the approvals stand on it.
+    const resolving = this.conflicts ? await this.conflicts.resolving(repo.name, pr.number).catch(() => false) : false;
+    // What the pull request changes now, read once for the two pushes below.
+    const prFiles =
+      (changed || resolving) && client && (this.conflicts || this.stacks) ? await client.listPullFilesAsNamed(repoFullName, pr.number).catch(() => null) : null;
+    // A push that resolves a conflict the merge line found is the round's to
+    // classify, and it is asked before the stacking rule: a stacked pull
+    // request whose update conflicted is resolved from the very head the
+    // line noted, and that push gets the round's re-review, never the line's
+    // kept approvals. In files many changes add to, the other seats'
+    // approvals stand and the lead re-checks only the resolution, below
+    // (`conflict-round.ts`); the merge waits for the lead's approval of it.
+    const round =
+      (changed || resolving) && this.conflicts && prFiles
+        ? await this.conflicts
+            .pushed({ repoName: repo.name, repoFullName, prNumber: pr.number, before, after: pr.head.sha, baseRef: base, prFiles })
+            .catch(() => null)
+        : null;
+    if (round?.review === 'lead-only') resolution = { before, files: round.files, at: round.at };
+    roundPush = Boolean(round);
+    // With no round open: the merge commit the line made to bring a stacked
+    // pull request up to date once what it was built on merged, matched by
+    // its SHA. Its diff lost only that work, which was reviewed and landed
+    // (`stacking.ts`).
+    const stackUpdate =
+      changed && !round && prFiles && this.stacks
+        ? await this.stacks.pushed({ repoName: repo.name, prNumber: pr.number, before, after: pr.head.sha, prFiles }).catch(() => false)
+        : false;
+    // The update made before a stacked pull request's first round held that
+    // round back for its own push (`updatedFirst`), so that push opens it,
+    // even when the merge left the diff as it was: let stand, the pull
+    // request had no round at all. A record that cannot be read is no such
+    // update, and the push is read as any other.
+    const opensRound =
+      !changed && !resolving && this.stacks
+        ? await this.stacks.opensRound({ repoName: repo.name, prNumber: pr.number, before, after: pr.head.sha }).catch(() => false)
+        : false;
 
-      if (((!changed && !resolving) || stackUpdate) && !opensRound) {
-        // The approvals stand and no reviewer is asked again. The gate is still
-        // refreshed, because it is a status on the new head and the old one's
-        // does not carry over.
-        const standing = await this.automation.reviewGateFor(repoFullName, { ...pr, baseRef: base });
-        await this.automation.setReviewGate({
-          repoFullName,
-          prNumber: pr.number,
-          sha: pr.head.sha,
-          state: standing.state,
-          description: await this.taskService.gateDescription(standing.description, repo.name),
-        });
-        console.log(
-          stackUpdate
-            ? `[bridge] ${repoFullName}#${pr.number}: brought up to date once what it was built on merged; approvals stand`
-            : `[bridge] ${repoFullName}#${pr.number}: the head moved but the diff against ${base} did not; approvals stand`,
-        );
-        return;
-      }
+    if (((!changed && !resolving) || stackUpdate) && !opensRound) {
+      // The approvals stand and no reviewer is asked again. The gate is still
+      // refreshed, because it is a status on the new head and the old one's
+      // does not carry over.
+      const standing = await this.automation.reviewGateFor(repoFullName, { ...pr, baseRef: base });
+      await this.automation.setReviewGate({
+        repoFullName,
+        prNumber: pr.number,
+        sha: pr.head.sha,
+        state: standing.state,
+        description: await this.taskService.gateDescription(standing.description, repo.name),
+      });
+      console.log(
+        stackUpdate
+          ? `[bridge] ${repoFullName}#${pr.number}: brought up to date once what it was built on merged; approvals stand`
+          : `[bridge] ${repoFullName}#${pr.number}: the head moved but the diff against ${base} did not; approvals stand`,
+      );
+      return;
+    }
 
-      if (!resolution) {
-        const dismissed = await this.automation.dismissStaleApprovals({
-          repoFullName,
-          prNumber: pr.number,
-          reason: 'superseded by new commits',
-        });
-        if (dismissed.length > 0) {
-          console.log(`[bridge] ${repoFullName}#${pr.number}: dismissed ${dismissed.join(', ')} — the diff changed`);
-        }
-      }
-
-      // The merge line's update changes the diff too, when the base changed
-      // the files this pull request does. It is made as the builder, or the
-      // automation account where the repository has no owner bot
-      // (`updaterFor`), so its sender is that account: it is known by the
-      // head the line recorded making it on.
-      lineUpdate = await this.lineUpdated(repo.name, pr.number, before, pr.head.sha);
-
-      // A reviewer or the automation account changed the diff. The commits can
-      // name the builder as their author, since whoever commits types that; the
-      // pusher is GitHub's to say. Recorded, so the gate fails on this head
-      // whenever it is set again (`checkAuthors`), not only now. The line's
-      // own update, made as the automation account where the repository has
-      // no owner bot, is not one (`pushedByLine`).
-      const pusher = payload.sender?.login ?? null;
-      const barred = changed && pusher ? accountsThatNeverAuthor(await bots.listBots()).find((account) => sameLogin(account.login, pusher)) : undefined;
-      if (barred && !(lineUpdate && (await this.pushedByLine(client, repoFullName, pr.number, { pusher, before, after: pr.head.sha })))) {
-        const push = { repo: repoFullName.toLowerCase(), pr: String(pr.number), sha: pr.head.sha, login: barred.login, why: barred.why };
-        await recordEvent({ source: 'platform', type: FORBIDDEN_PUSH, payload: push }).catch((error: unknown) =>
-          console.warn(`[bridge] ${repoFullName}#${pr.number}: forbidden push not recorded: ${error instanceof Error ? error.message : error}`),
-        );
-        await this.automation.setReviewGate({ repoFullName, prNumber: pr.number, sha: pr.head.sha, state: 'failure', description: forbiddenPushGate(push) });
-        await audit({ actor: barred.login, action: FORBIDDEN_PUSH, target: `${repo.name}#${pr.number}`, payload: { sha: pr.head.sha, login: barred.login, why: barred.why } }).catch(
-          () => undefined,
-        );
-        console.warn(`[bridge] ${repoFullName}#${pr.number}: ${barred.login} pushed ${pr.head.sha.slice(0, 7)}, which changed the diff — ${barred.why}`);
-        return;
+    if (!resolution) {
+      const dismissed = await this.automation.dismissStaleApprovals({
+        repoFullName,
+        prNumber: pr.number,
+        reason: 'superseded by new commits',
+      });
+      if (dismissed.length > 0) {
+        console.log(`[bridge] ${repoFullName}#${pr.number}: dismissed ${dismissed.join(', ')} — the diff changed`);
       }
     }
 
+    // The merge line's update changes the diff too, when the base changed
+    // the files this pull request does. It is made as the builder, or the
+    // automation account where the repository has no owner bot
+    // (`updaterFor`), so its sender is that account: it is known by the
+    // head the line recorded making it on.
+    lineUpdate = await this.lineUpdated(repo.name, pr.number, before, pr.head.sha);
+
+    // A reviewer or the automation account changed the diff. The commits can
+    // name the builder as their author, since whoever commits types that; the
+    // pusher is GitHub's to say. Recorded, so the gate fails on this head
+    // whenever it is set again (`checkAuthors`), not only now. The line's
+    // own update, made as the automation account where the repository has
+    // no owner bot, is not one (`pushedByLine`).
+    const pusher = payload.sender?.login ?? null;
+    const barred = changed && pusher ? accountsThatNeverAuthor(await bots.listBots()).find((account) => sameLogin(account.login, pusher)) : undefined;
+    if (barred && !(lineUpdate && (await this.pushedByLine(client, repoFullName, pr.number, { pusher, before, after: pr.head.sha })))) {
+      const push = { repo: repoFullName.toLowerCase(), pr: String(pr.number), sha: pr.head.sha, login: barred.login, why: barred.why };
+      await recordEvent({ source: 'platform', type: FORBIDDEN_PUSH, payload: push }).catch((error: unknown) =>
+        console.warn(`[bridge] ${repoFullName}#${pr.number}: forbidden push not recorded: ${error instanceof Error ? error.message : error}`),
+      );
+      await this.automation.setReviewGate({ repoFullName, prNumber: pr.number, sha: pr.head.sha, state: 'failure', description: forbiddenPushGate(push) });
+      await audit({ actor: barred.login, action: FORBIDDEN_PUSH, target: `${repo.name}#${pr.number}`, payload: { sha: pr.head.sha, login: barred.login, why: barred.why } }).catch(
+        () => undefined,
+      );
+      console.warn(`[bridge] ${repoFullName}#${pr.number}: ${barred.login} pushed ${pr.head.sha.slice(0, 7)}, which changed the diff — ${barred.why}`);
+      return;
+    }
+    await this.roundFor(payload, repo, repoFullName, pr, forIssue, { resolution, lineUpdate, roundPush }, {});
+  }
+
+  /**
+   * The round an opening or a push that changed the diff begins: recorded,
+   * then opened (`openRound`), or left to the update a stacked pull request
+   * gets first (`updatedFirst`).
+   */
+  private async roundFor(
+    payload: WebhookPayload,
+    repo: RepoRow,
+    repoFullName: string,
+    pr: NonNullable<WebhookPayload['pull_request']>,
+    forIssue: number | null,
+    push: { resolution: { before: string; files: string[]; at: string } | null; lineUpdate: boolean; roundPush: boolean },
+    options: { unheard?: 'opened' | 'synchronize' },
+  ): Promise<void> {
+    const { resolution, lineUpdate, roundPush } = push;
     // This diff's round begins here, before anything below can hold the work,
     // and a seat busy now is started by the gate sweep, which counts only the
     // reviews opened since. Recorded once the seats were being asked, a push
@@ -2877,7 +2999,7 @@ export class Webhooks {
       // unconditionally, a redelivered `opened` moved the round's start, so
       // the reviews already given on that head stopped counting; and a repair
       // racing a late delivery opened two.
-      const opened = await this.openFirstRound(repo.name, pr.number, pr.head.sha, options.unheard === true, open);
+      const opened = await this.openFirstRound(repo.name, pr.number, pr.head.sha, options.unheard === 'opened', open);
       if (!opened) console.log(`[bridge] ${repo.name}#${pr.number}: a review round on ${pr.head.sha.slice(0, 7)} is already open; this opening opens no other`);
       return;
     }
@@ -3782,7 +3904,7 @@ export class Webhooks {
           user: { login: author },
         },
       } as WebhookPayload,
-      { unheard: true },
+      { unheard: 'opened' },
     );
     if (!(await lastEventAt(REVIEW_FIRST_ROUND_FINISHED, { subjectRef, sha: pull.headSha }))) return false;
     if (await lastEventAt(REVIEW_FIRST_ROUND_FINISHED, { subjectRef, sha: pull.headSha, by: 'reconciler' })) {
@@ -3790,6 +3912,148 @@ export class Webhooks {
       await audit({ actor: 'reconciler', action: REVIEW_OPENED_UNHEARD, target: subjectRef, payload: { sha: pull.headSha, issue: issueNumber } }).catch(() => undefined);
     }
     return true;
+  }
+
+  /** The heads `pushUnheard` said it waits on, with what it said: said once a head, not every sweep. */
+  private readonly unheardSaid = new Map<string, string>();
+
+  private sayOnce(subjectRef: string, words: string): void {
+    if (this.unheardSaid.get(subjectRef) === words) return;
+    this.unheardSaid.set(subjectRef, words);
+    console.log(`[bridge] ${subjectRef}: ${words}`);
+  }
+
+  /**
+   * The last head the bridge took up a push to, opened a round on, or saw a
+   * conflict resolution pushed as: the head whose diff the round's approvals
+   * are on. Null when none was recorded, which is a first round, and
+   * `reviewUnheard`'s.
+   */
+  private async lastTakenUp(repoName: string, prNumber: number): Promise<string | null> {
+    const subjectRef = `${repoName}#${prNumber}`;
+    const [rounds, taken, resolved] = await Promise.all([
+      listEventsOfTypeWith(REVIEW_ROUND_OPENED, { subjectRef }),
+      listEventsOfTypeWith(HEAD_TAKEN_UP, { subjectRef }),
+      listEventsOfTypeWith(CONFLICT_RESOLVED, { repo: repoName, pr: prNumber }),
+    ]);
+    const heads = [
+      ...rounds.map((row) => ({ at: row.at, sha: (row.payload as { sha?: unknown } | null)?.sha })),
+      ...taken.map((row) => ({ at: row.at, sha: (row.payload as { sha?: unknown } | null)?.sha })),
+      ...resolved.map((row) => ({ at: row.at, sha: (row.payload as { to?: unknown } | null)?.to })),
+    ]
+      .filter((head): head is { at: string; sha: string } => typeof head.sha === 'string' && head.sha.length > 0)
+      .sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
+    return heads[0]?.sha ?? null;
+  }
+
+  /**
+   * An open crew pull request whose head moved with no `synchronize`
+   * delivered, found by the gate sweep. #442's head 7195638 went twelve hours
+   * unreviewed: the sweep computed "waiting on second-reviewer,
+   * security-reviewer" and asked neither, because `openMissingReviews` counts
+   * a seat's tasks from the newest round, and with the push lost that round
+   * was still the old head's.
+   *
+   * Runs the `synchronize` that never came through `onPullRequest`, so the
+   * diff comparison, the conflict round, the stacked and line updates, the
+   * dismissals, the forbidden-push check and the holds all apply as they
+   * would have, once (`takeUpPush`, ADR 0110). Its `before` is the last head
+   * taken up, so with several pushes lost the diff is compared with the one
+   * the approvals are on. Who pushed, which a delivery's `sender` says, is
+   * read from the branch's activity; any account that never authors among
+   * the pushes is taken for the pusher, so its push is still forbidden.
+   *
+   * `'taken-up'` once the head is taken up, by this or a delivery racing it;
+   * `'waiting'` while its builder works on it, whose pushes come as
+   * deliveries, or while who pushed cannot be read, with the gate pending;
+   * `'none'` when there is nothing to take up. A read that fails is thrown,
+   * and the sweep tries again on its next pass.
+   */
+  async pushUnheard(
+    repo: { name: string; fullName: string },
+    pull: {
+      number: number;
+      draft: boolean;
+      head: { sha: string; ref: string; repo?: { full_name: string } | null };
+      base: { ref: string };
+      labels: { name: string }[];
+      user?: { login: string } | null;
+      title?: string;
+      body?: string | null;
+      html_url?: string;
+      created_at?: string;
+    },
+  ): Promise<'taken-up' | 'waiting' | 'none'> {
+    const subjectRef = `${repo.name}#${pull.number}`;
+    const head = pull.head.sha;
+    const short = head.slice(0, 7);
+    const known = await this.lastTakenUp(repo.name, pull.number);
+    // An old round, or a lead-only resolution that records no round, from
+    // before heads were recorded as taken up, counts as one.
+    if (!known || known === head) return 'none';
+    if (
+      (await lastEventAt(HEAD_TAKEN_UP, { subjectRef, sha: head })) ||
+      (await lastEventAt(REVIEW_ROUND_OPENED, { subjectRef, sha: head })) ||
+      (await lastEventAt(CONFLICT_RESOLVED, { repo: repo.name, pr: pull.number, to: head }))
+    ) {
+      return 'none';
+    }
+    // Its builder's pushes come as deliveries, and the head it leaves is
+    // taken up once it ends.
+    const builder = await builderOn(subjectRef, pull.head.ref, issueNumberFromBranch(pull.head.ref));
+    if (builder) {
+      this.sayOnce(subjectRef, `${short} was pushed with no synchronize delivery; not taken up yet: ${builderWorkingWords(subjectRef, builder)}`);
+      return 'waiting';
+    }
+    const client = await asAutomation(this.automation['actors'], this.config);
+    if (!client) return 'none';
+
+    // Not knowing who pushed is not knowing that nobody barred did
+    // (`checkAuthors` holds to the same).
+    const chain = await client
+      .listBranchPushes(repo.fullName, pull.head.ref)
+      .then((pushes) => pushesBetween(pushes, known, head))
+      .catch(() => null);
+    if (!chain || chain.some((push) => !push.actor)) {
+      const words = `${short} was pushed with no delivery, and who pushed it could not be read from GitHub; the gate sweep asks again`;
+      await this.automation.setReviewGate({ repoFullName: repo.fullName, prNumber: pull.number, sha: head, state: 'pending', description: words });
+      this.sayOnce(subjectRef, words);
+      return 'waiting';
+    }
+    const barred = accountsThatNeverAuthor(await bots.listBots());
+    const pusher = chain.find((push) => barred.some((account) => sameLogin(account.login, push.actor!)))?.actor ?? chain[0]!.actor!;
+
+    await this.onPullRequest(
+      {
+        action: 'synchronize',
+        before: known,
+        repository: { name: repo.name, full_name: repo.fullName },
+        sender: { login: pusher },
+        pull_request: {
+          number: pull.number,
+          title: pull.title ?? '',
+          body: pull.body ?? null,
+          html_url: pull.html_url ?? '',
+          draft: pull.draft,
+          state: 'open',
+          ...(pull.created_at ? { created_at: pull.created_at } : {}),
+          head: { sha: head, ref: pull.head.ref, repo: pull.head.repo ?? null },
+          base: { ref: pull.base.ref },
+          labels: pull.labels.map((label) => ({ name: label.name })),
+          user: pull.user ? { login: pull.user.login } : null,
+        },
+      } as WebhookPayload,
+      { unheard: 'synchronize' },
+    );
+    if (!(await lastEventAt(HEAD_TAKEN_UP, { subjectRef, sha: head }))) return 'none';
+    this.unheardSaid.delete(subjectRef);
+    if (await lastEventAt(HEAD_TAKEN_UP, { subjectRef, sha: head, by: 'gate-sweep' })) {
+      console.log(
+        `[bridge] ${subjectRef}: ${short} was pushed with no synchronize delivery (last taken up ${known.slice(0, 7)}, pushed by ${pusher}); taken up as its push`,
+      );
+      await audit({ actor: 'gate-sweep', action: REVIEW_PUSH_UNHEARD, target: subjectRef, payload: { sha: head, before: known, pusher } }).catch(() => undefined);
+    }
+    return 'taken-up';
   }
 
   /**

@@ -26,6 +26,7 @@ import {
   deployFailedOnTesting,
   deploymentOutcome,
   failedAt,
+  HEAD_TAKEN_UP,
   ownWords,
   promotedCandidate,
   promoteOverridden,
@@ -13002,5 +13003,371 @@ describe('a review seat a person switched off, when a pull request opens', () =>
   it('asks it again once a person switched it back on', async () => {
     const { asked } = await open(JSON.stringify({ 'second-reviewer': { off: false, by: 'jane@example.com', at: '2026-12-09T11:00:00Z' } }));
     expect(asked).toContain(SECOND);
+  });
+});
+
+/**
+ * #442's head 7195638 went twelve hours unreviewed: its `synchronize` never
+ * came, so the newest round was still the old head's, every seat's task on
+ * that head counted as asked (`openMissingReviews`), and the gate sweep said
+ * "waiting on second-reviewer, security-reviewer" and asked neither. The
+ * sweep now takes such a head up as the push that never came
+ * (`pushUnheard`), and a push is handled once, by its delivery or the sweep
+ * (ADR 0110).
+ */
+describe('a push no synchronize was delivered for, taken up by the gate sweep (#444)', () => {
+  const A = 'a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1';
+  const B = '7195638'.padEnd(40, '0');
+  const X = 'c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3';
+  const BRANCH = 'agent/openadlc-atlas-janedoe/442-issue-442';
+  const BUILDER = { id: 'bot-builder', name: 'openadlc-atlas-janedoe', slot: 'builder', role: 'implement', githubLogin: 'openadlc-atlas-janedoe' };
+  const SECOND = { id: 'bot-second', name: 'openadlc-vega-janedoe', slot: 'second-reviewer', role: 'review_second', githubLogin: 'openadlc-vega-janedoe' };
+  const SECURITY = { id: 'bot-security', name: 'openadlc-sentinel-janedoe', slot: 'security-reviewer', role: 'review_security', githubLogin: 'openadlc-sentinel-janedoe' };
+  const LEAD = { id: 'bot-lead', name: 'openadlc-sydney-janedoe', slot: 'lead-reviewer', role: 'review_lead', githubLogin: 'openadlc-sydney-janedoe' };
+  const FILES = ['apps/bridge/src/scheduler.ts'];
+  const CONFIG = { automationBot: null, humans: [], review: { maxRounds: 3 } };
+  const REPO = { name: 'openadlc', fullName: 'janedoe/openadlc' };
+  const SUBJECT = 'openadlc#442';
+  const NOW = '2026-12-17T13:00:00.000Z';
+  const PULL = {
+    number: 442,
+    draft: false,
+    title: 'Redeliver what GitHub could not deliver',
+    body: 'Closes #442',
+    html_url: 'https://github.test/janedoe/openadlc/pull/442',
+    head: { sha: B, ref: BRANCH, repo: { full_name: 'janedoe/openadlc' } },
+    base: { ref: 'main' },
+    labels: [] as { name: string }[],
+    user: { login: BUILDER.name },
+  };
+
+  /** Every event recorded, with when, read back as the store would. */
+  let log: { type: string; payload: Record<string, unknown>; at: string }[] = [];
+  const held = new Map<string, Promise<unknown>>();
+  let restore: () => void = () => undefined;
+  let logged: string[] = [];
+
+  beforeEach(async () => {
+    const db = await import('@openadlc/db');
+    held.clear();
+    logged = [];
+    // The round on A, which both seats reviewed.
+    log = [{ type: 'review.round_opened', payload: { subjectRef: SUBJECT, sha: A }, at: '2026-12-17T01:00:00.000Z' }];
+    const record = vi.mocked(db.recordEvent).getMockImplementation()!;
+    const lastAt = vi.mocked(db.lastEventAt).getMockImplementation()!;
+    const listWith = vi.mocked(db.listEventsOfTypeWith).getMockImplementation()!;
+    const lock = vi.mocked(db.withAdvisoryLock).getMockImplementation()!;
+    const onSubjects = vi.mocked(db.tasks.listTasksOnSubjects).getMockImplementation()!;
+    const matches = (event: { payload: Record<string, unknown> }, fields: Record<string, unknown>) =>
+      Object.entries(fields).every(([key, value]) => event.payload[key] === value);
+    vi.mocked(db.recordEvent).mockImplementation(async (event) => {
+      log.push({ type: event.type, payload: event.payload as Record<string, unknown>, at: new Date().toISOString() });
+      return record(event);
+    });
+    vi.mocked(db.lastEventAt).mockImplementation(
+      async (type, fields) => [...log].reverse().find((event) => event.type === type && matches(event, fields))?.at ?? null,
+    );
+    vi.mocked(db.listEventsOfTypeWith).mockImplementation(async (type, fields) =>
+      [...log]
+        .reverse()
+        .filter((event) => event.type === type && matches(event, fields))
+        .map((event, index) => ({ id: index, at: event.at, payload: event.payload })),
+    );
+    // Who holds each lock, so two takers really wait on each other as Postgres's would.
+    vi.mocked(db.withAdvisoryLock).mockImplementation(async (key, fn) => {
+      const before = held.get(key) ?? Promise.resolve();
+      const mine = before.then(() => fn());
+      held.set(key, mine.catch(() => undefined));
+      return mine;
+    });
+    vi.mocked(db.tasks.listTasksOnSubjects).mockImplementation((async (refs: readonly string[]) =>
+      store.botTasks.filter((task) => refs.includes(task.subjectRef as string))) as never);
+    restore = () => {
+      vi.mocked(db.recordEvent).mockImplementation(record);
+      vi.mocked(db.lastEventAt).mockImplementation(lastAt);
+      vi.mocked(db.listEventsOfTypeWith).mockImplementation(listWith);
+      vi.mocked(db.withAdvisoryLock).mockImplementation(lock);
+      vi.mocked(db.tasks.listTasksOnSubjects).mockImplementation(onSubjects);
+    };
+    store.bots = [BUILDER, SECOND, SECURITY, LEAD];
+    store.lease = { id: 'lease-442', botId: BUILDER.id, prNumber: 442, declaredPaths: FILES };
+    store.issue = { number: 442, stage: 'review', labels: ['adlc:review'] };
+    // Both seats reviewed A, and their tasks are done.
+    store.botTasks = [
+      { id: 'task-second-a', botId: SECOND.id, kind: 'review', subjectRef: SUBJECT, state: 'done', createdAt: '2026-12-17T01:00:05.000Z' },
+      { id: 'task-security-a', botId: SECURITY.id, kind: 'review', subjectRef: SUBJECT, state: 'done', createdAt: '2026-12-17T01:00:05.000Z' },
+    ];
+    store.localCiPasses = new Set([A, B]);
+    vi.mocked(audit).mockClear();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date(NOW));
+    vi.spyOn(console, 'log').mockImplementation((line: unknown) => void logged.push(String(line)));
+    vi.spyOn(console, 'warn').mockImplementation((line: unknown) => void logged.push(String(line)));
+  });
+
+  afterEach(() => {
+    restore();
+    store.issue = null;
+    store.lease = null;
+    vi.useRealTimers();
+    vi.mocked(console.log).mockRestore();
+    vi.mocked(console.warn).mockRestore();
+  });
+
+  type Push = { before: string; after: string; actor: string | null; at: string };
+  function bridge(options: { sameDiff?: boolean; pushes?: () => Promise<Push[]>; conflicts?: ConflictRounds } = {}) {
+    const gates: { sha: string; state: string; description: string }[] = [];
+    const github = {
+      diffFingerprint: async (_repo: string, _base: string, sha: string) => (options.sameDiff ? 'the diff as it was approved' : `the diff at ${sha}`),
+      listPullFiles: async () => FILES,
+      listPullFilesAsNamed: async () => FILES,
+      listEveryPullFile: async () => ({ files: FILES, complete: true, renamedFrom: [] }),
+      readFileIfPresent: async () => null,
+      changedFilesBetween: async () => FILES,
+      listBranchPushes: vi.fn(options.pushes ?? (async (): Promise<Push[]> => [{ before: A, after: B, actor: BUILDER.name, at: '2026-12-17T01:30:00Z' }])),
+    };
+    const automation = {
+      actors: { asBot: async () => github },
+      reviewGateFor: vi.fn(async () => ({ state: 'success', description: 'every requested review has been posted' })),
+      setReviewGate: vi.fn(async (input: { sha: string; state: string; description: string }) => {
+        gates.push({ sha: input.sha, state: input.state, description: input.description });
+        return input;
+      }),
+      dismissStaleApprovals: vi.fn(async () => [SECOND.name, SECURITY.name]),
+      moveStage: vi.fn(async () => ({ moved: true })),
+      comment: vi.fn(async () => 'https://github.test/c/1'),
+      decideReviewers: vi.fn(() => ({
+        reviewers: [SECOND.name, SECURITY.name, LEAD.name],
+        lead: LEAD.name,
+        approvers: [LEAD.name],
+        reasons: {},
+        humanReviewRequired: false,
+      })),
+      closingIssueLabels: vi.fn(async () => []),
+      requestReviewers: vi.fn(async () => []),
+      humansRequiredFor: vi.fn(async () => ({ rules: [], required: [] })),
+      setHumanReviewLabels: vi.fn(async () => undefined),
+      dropUnneededHumanRequests: vi.fn(async () => undefined),
+      computeReviewGate: vi.fn(() => ({ state: 'pending', description: `waiting on ${SECOND.name}, ${SECURITY.name}` })),
+      cannotReviewHere: vi.fn(async () => new Map()),
+    };
+    const open = vi.fn(async (input: { bot: string; kind: string; subjectRef: string }) => {
+      const id = `task-${store.botTasks.length + 1}`;
+      store.botTasks.push({ id, botId: store.bots.find((bot) => bot.name === input.bot)?.id, kind: input.kind, subjectRef: input.subjectRef, state: 'running', createdAt: new Date().toISOString() });
+      return { taskId: id, session: id };
+    });
+    const taskService = taskServiceOpening(open as never);
+    taskService.seatPauses = async () => ({});
+    const webhooks = new Webhooks(CONFIG as never, automation as never, {} as never, taskService, {} as never, { leave: async () => undefined } as never);
+    if (options.conflicts) webhooks.useConflictRounds(options.conflicts);
+    const reviewsOnB = () => store.botTasks.filter((task) => task.kind === 'review' && task.createdAt === NOW).map((task) => task.botId);
+    return { webhooks, automation, taskService, open, gates, github, reviewsOnB };
+  }
+
+  function delivered(webhooks: Webhooks, sender = BUILDER.name) {
+    return webhooks.receive(
+      'pull_request',
+      {
+        action: 'synchronize',
+        before: A,
+        pull_request: { ...PULL, state: 'open' },
+        repository: { name: 'openadlc', full_name: 'janedoe/openadlc' },
+        sender: { login: sender },
+      } as never,
+      `delivery-${Math.random()}`,
+    );
+  }
+
+  const of = (type: string) => log.filter((event) => event.type === type).map((event) => event.payload);
+  const roundsOn = (sha: string) => of('review.round_opened').filter((payload) => payload.sha === sha);
+
+  describe('its synchronize, delivered', () => {
+    const nothing = (): void => undefined;
+    it.each<[string, { sameDiff?: boolean }, string, () => void]>([
+      ['a push that left the diff as it was, whose approvals stand', { sameDiff: true }, BUILDER.name, nothing],
+      ['a push that changed the diff, whose round opens', {}, BUILDER.name, nothing],
+      ['a push a reviewer made, which is forbidden', {}, SECOND.name, nothing],
+      ['a push with no local CI pass, held', {}, BUILDER.name, () => void store.localCiPasses.delete(B)],
+    ])('records the head as taken up on %s', async (_name, options, sender, arrange) => {
+      arrange();
+      const { webhooks } = bridge(options);
+
+      await delivered(webhooks, sender);
+
+      expect(of(HEAD_TAKEN_UP)).toEqual([{ subjectRef: SUBJECT, sha: B, before: A }]);
+    });
+
+    it('handles a redelivery of the same push not again: one round on its head, and each seat asked once', async () => {
+      const { webhooks, reviewsOnB, automation } = bridge();
+
+      await delivered(webhooks);
+      await delivered(webhooks);
+
+      expect(roundsOn(B)).toHaveLength(1);
+      expect(of(HEAD_TAKEN_UP)).toHaveLength(1);
+      expect(reviewsOnB()).toEqual([SECOND.id, SECURITY.id]);
+      expect(automation.dismissStaleApprovals).toHaveBeenCalledTimes(1);
+      expect(logged).toContain(`[bridge] ${SUBJECT}: 7195638 was already taken up; this push is not handled again`);
+    });
+  });
+
+  it('replays #442: the seats that reviewed A are not asked on B by the sweep alone, and are once B is taken up as its push', async () => {
+    const { webhooks, taskService, automation, github, reviewsOnB } = bridge();
+    const input = { repo: { name: 'openadlc' }, prNumber: 442, branch: BRANCH, issueNumber: 442 };
+    // What the gate sweep did for twelve hours: the round is A's, and the seats' tasks on it count.
+    expect(await taskService.openMissingReviews({ ...input, waitingOn: [SECOND.name, SECURITY.name] })).toEqual([]);
+
+    expect(await webhooks.pushUnheard(REPO, PULL)).toBe('taken-up');
+
+    expect(github.listBranchPushes).toHaveBeenCalledWith('janedoe/openadlc', BRANCH);
+    expect(roundsOn(B)).toEqual([{ subjectRef: SUBJECT, sha: B }]);
+    expect(of(HEAD_TAKEN_UP)).toEqual([{ subjectRef: SUBJECT, sha: B, before: A, by: 'gate-sweep' }]);
+    expect(automation.dismissStaleApprovals).toHaveBeenCalledWith(expect.objectContaining({ prNumber: 442 }));
+    expect(reviewsOnB()).toEqual([SECOND.id, SECURITY.id]);
+    expect(logged).toContain(
+      `[bridge] ${SUBJECT}: 7195638 was pushed with no synchronize delivery (last taken up a1a1a1a, pushed by ${BUILDER.name}); taken up as its push`,
+    );
+    expect(vi.mocked(audit)).toHaveBeenCalledWith({ actor: 'gate-sweep', action: 'review.push_unheard', target: SUBJECT, payload: { sha: B, before: A, pusher: BUILDER.name } });
+
+    // Asked on B, they are not asked again; and B is not taken up twice.
+    expect(await taskService.openMissingReviews({ ...input, waitingOn: [SECOND.name, SECURITY.name] })).toEqual([]);
+    expect(await webhooks.pushUnheard(REPO, PULL)).toBe('none');
+    expect(roundsOn(B)).toHaveLength(1);
+  });
+
+  it('lets the approvals stand on a head whose diff is A’s, asks no seat, and sets the gate on it', async () => {
+    const { webhooks, open, gates, automation } = bridge({ sameDiff: true });
+
+    expect(await webhooks.pushUnheard(REPO, PULL)).toBe('taken-up');
+
+    expect(roundsOn(B)).toEqual([]);
+    expect(open).not.toHaveBeenCalled();
+    expect(automation.dismissStaleApprovals).not.toHaveBeenCalled();
+    expect(gates).toEqual([{ sha: B, state: 'success', description: 'every requested review has been posted' }]);
+    expect(of(HEAD_TAKEN_UP)).toEqual([{ subjectRef: SUBJECT, sha: B, before: A, by: 'gate-sweep' }]);
+    expect(await webhooks.pushUnheard(REPO, PULL)).toBe('none');
+  });
+
+  it.each([
+    ['an implement task on its branch', { id: 'task-build', botId: BUILDER.id, kind: 'implement', subjectRef: 'openadlc#442', branch: BRANCH, state: 'running', createdAt: '2026-12-17T12:00:00.000Z' }],
+    ['a patch task on the pull request', { id: 'task-patch', botId: BUILDER.id, kind: 'patch', subjectRef: SUBJECT, branch: BRANCH, state: 'queued', createdAt: '2026-12-17T12:00:00.000Z' }],
+  ])('waits while the builder works on it, with %s: nothing read from GitHub, nothing written', async (_name, task) => {
+    store.botTasks.push(task);
+    const { webhooks, github, gates, open } = bridge();
+    const before = log.length;
+
+    expect(await webhooks.pushUnheard(REPO, PULL)).toBe('waiting');
+    expect(await webhooks.pushUnheard(REPO, PULL)).toBe('waiting');
+
+    expect(log).toHaveLength(before);
+    expect(github.listBranchPushes).not.toHaveBeenCalled();
+    expect(gates).toEqual([]);
+    expect(open).not.toHaveBeenCalled();
+    // Said once a head, not every sweep.
+    expect(logged.filter((line) => line.includes('was pushed with no synchronize delivery; not taken up yet'))).toHaveLength(1);
+  });
+
+  it('takes a lead-only conflict resolution up as one: recorded A to B, no approval dismissed, no round, and the lead’s re-check opened', async () => {
+    const conflicts = new ConflictRounds({
+      taskService: { open: vi.fn() } as never,
+      client: async () => ({ changedFilesBetween: async () => ['Makefile'] }) as never,
+      backToBuild: vi.fn(),
+      record: async ({ type, payload }) => void log.push({ type, payload: payload as Record<string, unknown>, at: new Date().toISOString() }),
+      events: async (type) => log.filter((event) => event.type === type).map(({ at, payload }) => ({ at, payload })),
+      now: () => Date.now(),
+    });
+    log.push({
+      type: CONFLICT_RESOLVING,
+      payload: { repo: 'openadlc', pr: 442, issue: 442, files: ['Makefile'], review: 'lead-only', head: A, prFiles: FILES },
+      at: '2026-12-17T02:00:00.000Z',
+    });
+    const { webhooks, automation, open } = bridge({ conflicts });
+
+    expect(await webhooks.pushUnheard(REPO, PULL)).toBe('taken-up');
+
+    expect(of(CONFLICT_RESOLVED)).toEqual([expect.objectContaining({ review: 'lead-only', from: A, to: B })]);
+    expect(automation.dismissStaleApprovals).not.toHaveBeenCalled();
+    expect(roundsOn(B)).toEqual([]);
+    expect(open).toHaveBeenCalledWith(
+      expect.objectContaining({ bot: LEAD.name, subjectRef: SUBJECT, extraContext: [expect.objectContaining({ name: 'resolution-check.md' })] }),
+    );
+    expect(await webhooks.pushUnheard(REPO, PULL)).toBe('none');
+  });
+
+  it('takes a reviewer’s push among those lost for the pusher, so it is forbidden and no seat is asked', async () => {
+    // The reviewer pushed X, the builder B on top: the newest pusher alone would hide it.
+    const { webhooks, gates, open } = bridge({
+      pushes: async () => [
+        { before: X, after: B, actor: BUILDER.name, at: '2026-12-17T01:40:00Z' },
+        { before: A, after: X, actor: SECOND.name, at: '2026-12-17T01:30:00Z' },
+      ],
+    });
+
+    expect(await webhooks.pushUnheard(REPO, PULL)).toBe('taken-up');
+
+    expect(store.events.filter((event) => event.type === 'pr.forbidden_push').map((event) => event.payload)).toEqual([
+      expect.objectContaining({ sha: B, login: SECOND.name }),
+    ]);
+    expect(gates.at(-1)).toMatchObject({ sha: B, state: 'failure' });
+    expect(open).not.toHaveBeenCalled();
+    expect(roundsOn(B)).toEqual([]);
+  });
+
+  it.each([
+    ['cannot be read', async (): Promise<Push[]> => Promise.reject(new Error('GitHub answered 502'))],
+    ['does not reach the head last taken up', async (): Promise<Push[]> => [{ before: X, after: B, actor: BUILDER.name, at: '2026-12-17T01:40:00Z' }]],
+    ['names no pusher', async (): Promise<Push[]> => [{ before: A, after: B, actor: null, at: '2026-12-17T01:40:00Z' }]],
+  ])('waits with the gate pending when the branch’s activity %s, and takes the head up once it can be read', async (_name, pushes) => {
+    const { webhooks, github, gates, open } = bridge({ pushes });
+
+    expect(await webhooks.pushUnheard(REPO, PULL)).toBe('waiting');
+
+    expect(gates).toEqual([
+      { sha: B, state: 'pending', description: '7195638 was pushed with no delivery, and who pushed it could not be read from GitHub; the gate sweep asks again' },
+    ]);
+    expect(roundsOn(B)).toEqual([]);
+    expect(of(HEAD_TAKEN_UP)).toEqual([]);
+    expect(open).not.toHaveBeenCalled();
+
+    github.listBranchPushes.mockImplementation(async () => [{ before: A, after: B, actor: BUILDER.name, at: '2026-12-17T01:30:00Z' }]);
+    expect(await webhooks.pushUnheard(REPO, PULL)).toBe('taken-up');
+    expect(roundsOn(B)).toHaveLength(1);
+  });
+
+  it('leaves one round when the late delivery and the sweep race on the same head', async () => {
+    const db = await import('@openadlc/db');
+    const { webhooks, reviewsOnB } = bridge();
+    // The take-up's read is slow to come back, as a database's is: only the
+    // lock keeps the second from reading before the first has recorded.
+    const answer = vi.mocked(db.lastEventAt).getMockImplementation()!;
+    vi.mocked(db.lastEventAt).mockImplementation(async (type, fields) => {
+      const read = await answer(type, fields);
+      if (type === HEAD_TAKEN_UP) await new Promise((resolve) => setTimeout(resolve, 20));
+      return read;
+    });
+
+    const [taken] = await Promise.all([webhooks.pushUnheard(REPO, PULL), delivered(webhooks)]);
+
+    expect(taken).toBe('taken-up');
+    expect(roundsOn(B)).toHaveLength(1);
+    expect(of(HEAD_TAKEN_UP)).toHaveLength(1);
+    expect(reviewsOnB()).toEqual([SECOND.id, SECURITY.id]);
+  });
+
+  it('takes up nothing on a pull request with no round, or whose head already has one', async () => {
+    const { webhooks, github } = bridge();
+    log = [];
+    expect(await webhooks.pushUnheard(REPO, PULL)).toBe('none');
+
+    log = [{ type: 'review.round_opened', payload: { subjectRef: SUBJECT, sha: B }, at: '2026-12-17T01:00:00.000Z' }];
+    expect(await webhooks.pushUnheard(REPO, PULL)).toBe('none');
+
+    // A lead-only resolution to B, from before heads were recorded as taken up, records no round.
+    log = [
+      { type: 'review.round_opened', payload: { subjectRef: SUBJECT, sha: A }, at: '2026-12-17T01:00:00.000Z' },
+      { type: CONFLICT_RESOLVED, payload: { repo: 'openadlc', pr: 442, review: 'lead-only', from: A, to: B }, at: '2026-12-17T02:00:00.000Z' },
+    ];
+    expect(await webhooks.pushUnheard(REPO, PULL)).toBe('none');
+    expect(github.listBranchPushes).not.toHaveBeenCalled();
   });
 });

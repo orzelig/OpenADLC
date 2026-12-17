@@ -619,6 +619,8 @@ async function main(): Promise<void> {
   );
   scheduler.useDelivery(pipeline, delivery);
   scheduler.useHostChecks(hostChecks);
+  // A head whose `synchronize` never came is taken up as its push by the gate sweep (docs/adr/0110).
+  scheduler.useUnheardPushes((repo, pull) => webhooks.pushUnheard(repo, pull));
   scheduler.useReleaseRuns(releaseRuns);
   scheduler.useStacking(stacking);
   // Routines (docs/adr/0090): the `routines` job files those that fall due,

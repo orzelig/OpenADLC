@@ -74,6 +74,34 @@ describe('the commits on a pull request, and who wrote them', () => {
   });
 });
 
+describe('the pushes to a branch, from the repository’s activity', () => {
+  it('asks for the branch’s activity, newest first, and keeps its pushes and force pushes with who made them', async () => {
+    const asked: string[] = [];
+    const fetchImpl = (async (url: string | URL) => {
+      const address = new URL(String(url));
+      asked.push(`${address.pathname}${address.search}`);
+      return new Response(
+        JSON.stringify([
+          { id: 4, before: 'b'.repeat(40), after: 'c'.repeat(40), ref: 'refs/heads/agent/x/5-y', timestamp: '2026-12-17T10:02:00Z', activity_type: 'force_push', actor: { login: 'openadlc-vega-janedoe' } },
+          { id: 3, before: 'a'.repeat(40), after: 'b'.repeat(40), ref: 'refs/heads/agent/x/5-y', timestamp: '2026-12-17T10:01:00Z', activity_type: 'push', actor: { login: 'openadlc-atlas-janedoe' } },
+          { id: 2, before: 'a'.repeat(40), after: 'a'.repeat(40), ref: 'refs/heads/agent/x/5-y', timestamp: '2026-12-17T10:00:30Z', activity_type: 'merge_queue_merge', actor: { login: 'github' } },
+          { id: 1, before: '0'.repeat(40), after: 'a'.repeat(40), ref: 'refs/heads/agent/x/5-y', timestamp: '2026-12-17T10:00:00Z', activity_type: 'branch_creation', actor: null },
+        ]),
+        { status: 200 },
+      );
+    }) as typeof fetch;
+    const client = new GitHubClient({ token: 't', actingAs: 'openadlc-app', fetchImpl });
+
+    const pushes = await client.listBranchPushes('janedoe/openadlc', 'agent/x/5-y');
+
+    expect(asked).toEqual(['/repos/janedoe/openadlc/activity?ref=refs%2Fheads%2Fagent%2Fx%2F5-y&direction=desc&per_page=100']);
+    expect(pushes).toEqual([
+      { before: 'b'.repeat(40), after: 'c'.repeat(40), actor: 'openadlc-vega-janedoe', at: '2026-12-17T10:02:00Z' },
+      { before: 'a'.repeat(40), after: 'b'.repeat(40), actor: 'openadlc-atlas-janedoe', at: '2026-12-17T10:01:00Z' },
+    ]);
+  });
+});
+
 describe('a call GitHub refuses', () => {
   const refusing = (headers: Record<string, string>) =>
     (async () =>

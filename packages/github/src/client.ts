@@ -1529,6 +1529,29 @@ export class GitHubClient {
   }
 
   /**
+   * The pushes to a branch of this repository GitHub's repository activity
+   * keeps, newest first, at most a hundred: what each moved the branch from
+   * and to, who pushed it, and when. A plain push and a force push both, and
+   * nothing else the activity lists (a branch's creation or deletion, a merge
+   * queue's).
+   *
+   * Who pushed is what a delivery's `sender` says, and the one fact about a
+   * push the pusher cannot choose; the commits' authors are typed by whoever
+   * commits. With the `synchronize` lost, as when the webhook tunnel is down,
+   * this is where the bridge reads it instead (`Webhooks.pushUnheard`). It
+   * needs only metadata read on the repository.
+   */
+  async listBranchPushes(repo: string, branch: string): Promise<{ before: string; after: string; actor: string | null; at: string }[]> {
+    const ref = encodeURIComponent(`refs/heads/${branch}`);
+    const listed = await this.request<
+      { before?: string | null; after?: string | null; timestamp?: string; activity_type?: string; actor?: { login?: string | null } | null }[]
+    >('GET', `/repos/${repo}/activity?ref=${ref}&direction=desc&per_page=${PAGE}`);
+    return listed
+      .filter((entry) => (entry.activity_type === 'push' || entry.activity_type === 'force_push') && entry.before && entry.after)
+      .map((entry) => ({ before: entry.before!, after: entry.after!, actor: entry.actor?.login ?? null, at: entry.timestamp ?? '' }));
+  }
+
+  /**
    * Every commit on a pull request, with who wrote it.
    *
    * `authorLogin` is the account GitHub matched the author to, and is null when

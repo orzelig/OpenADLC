@@ -1523,6 +1523,24 @@ task's session, rather than waiting for the role's next task
   or a race leaves one round; an opening that failed after its claim is
   finished by the next delivery or reconcile pass, on the same round
   (docs/adr/0077-a-pull-requests-first-round-is-claimed-once-by-its-delivery-or-by-reconcile.md).
+  A push is taken up once in the same way. Its `synchronize` and the gate
+  sweep's repair of a lost one both run under that lock, and whatever the
+  push came to is recorded as `review.head_taken_up`. That means approvals
+  standing, a round opened, a forbidden push, or a local-CI or conflict hold.
+  A redelivered push does nothing.
+- **A push no delivery brought is taken up by the gate sweep.** Before it
+  settles a pull request, the sweep compares its head on GitHub with the last
+  head taken up: the newest round, take-up or conflict resolution
+  (`Webhooks.pushUnheard`). On a new head, it runs the `synchronize` that never
+  came through the same handler, with `before` set to that last head, so the
+  diff comparison, conflict round, dismissals and holds all apply. Who pushed
+  is read from the branch's repository activity (`listBranchPushes`). If an
+  account that never authors pushed anywhere along the way, that account is
+  the pusher. While a builder works on the pull request the sweep waits, and
+  so it does, with the gate pending, while who pushed cannot be read. Without
+  this, the round stayed on the old head, every seat's task on it counted as
+  asked, and the gate waited on seats nobody asked
+  (docs/adr/0110-a-push-with-no-delivery-is-taken-up-by-the-gate-sweep.md).
 - **The reconciler** (every 15 minutes) compares GitHub with the board and
   repairs what a missed delivery left wrong: an issue never heard of, a stage
   changed by hand, a merge whose delivery never came (the issue GitHub closed

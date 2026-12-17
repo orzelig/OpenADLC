@@ -898,6 +898,11 @@ interface OpenPull {
   labels: { name: string }[];
   user?: { login: string; id?: number } | null;
   author_association?: string;
+  /** As GitHub lists them, for the `synchronize` built for a push never delivered (`Webhooks.pushUnheard`). */
+  title?: string;
+  body?: string | null;
+  html_url?: string;
+  created_at?: string;
 }
 
 /** GitHub's largest page, and how many of them the gate sweep reads of one repository: a thousand open pull requests. */
@@ -1113,6 +1118,20 @@ export class Scheduler {
             const round = await lastEventAt(REVIEW_ROUND_OPENED, { subjectRef: `${repo.name}#${opened.number}` }).catch(() => null);
             if (!round) continue;
           }
+
+          // A head no `synchronize` was delivered for is taken up as that push
+          // first (`Webhooks.pushUnheard`, ADR 0110): the round is the old
+          // head's until then, every seat's task on it counts as asked, and
+          // the gate waited on seats nobody asked (#442). Taken up or waiting,
+          // what it did is this pass's word on the pull request; the next
+          // settles it on the new round. One that throws is settled as before.
+          if (this.unheardPushes) {
+            const took = await this.unheardPushes(repo, opened).catch((error: unknown) => {
+              actions.push(`${repo.name}#${opened.number}: a push with no delivery was not taken up: ${error instanceof Error ? error.message : error}`);
+              return 'none' as const;
+            });
+            if (took !== 'none') continue;
+          }
           const pull = {
             number: opened.number,
             draft: opened.draft,
@@ -1304,6 +1323,13 @@ export class Scheduler {
   /** A repository's host check (`host-check-service.ts`): asked for on the review sweep, and its lost runs found. */
   useHostChecks(service: Pick<HostCheckService, 'request' | 'sweep'>): void {
     this.hostChecks = service;
+  }
+
+  private unheardPushes: ((repo: { name: string; fullName: string }, pull: OpenPull) => Promise<'taken-up' | 'waiting' | 'none'>) | null = null;
+
+  /** Takes up a head whose `synchronize` never came, on the gate sweep (`Webhooks.pushUnheard`, wired in `main.ts`). */
+  useUnheardPushes(take: (repo: { name: string; fullName: string }, pull: OpenPull) => Promise<'taken-up' | 'waiting' | 'none'>): void {
+    this.unheardPushes = take;
   }
 
   private releaseRuns: Pick<ReleaseService, 'sweep'> | null = null;

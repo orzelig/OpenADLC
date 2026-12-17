@@ -1741,12 +1741,20 @@ describe('the gates of pull requests in review, worked out again', () => {
             ]
           : { statuses: options.standing ? [{ context: 'review-gate', ...options.standing }] : [] },
     };
+    const reviewStanding = vi.fn(async () => ({
+      gate: options.gate,
+      decision: { lead: 'openadlc-sydney-janedoe', reviewers: [], approvers: [] },
+      posted: [],
+      approved: options.approved ?? [],
+      leadDue: null,
+    }));
+    const taskService = new TaskService({} as never, {} as never, {} as never);
     const scheduler = new Scheduler(
       { automationBot: 'flow' } as never,
       {} as never,
       {
         actors: { asBot: async () => github },
-        reviewStanding: async () => ({ gate: options.gate, decision: { lead: 'openadlc-sydney-janedoe', reviewers: [], approvers: [] }, posted: [], approved: options.approved ?? [], leadDue: null }),
+        reviewStanding,
         setReviewGate: async (input: { state: string; description: string }) => {
           published.push({ state: input.state, description: input.description });
           return { state: input.state, description: input.description };
@@ -1759,10 +1767,54 @@ describe('the gates of pull requests in review, worked out again', () => {
           entered.push(input);
         },
       } as never,
-      new TaskService({} as never, {} as never, {} as never) as never,
+      taskService as never,
     );
-    return { scheduler, published, entered };
+    return { scheduler, published, entered, reviewStanding, taskService };
   }
+
+  describe('a head whose synchronize was never delivered (#444)', () => {
+    function hooked(take: () => Promise<'taken-up' | 'waiting' | 'none'>) {
+      const swept = sweep({ standing: null, gate: { state: 'pending', description: 'waiting on openadlc-vega-janedoe' } });
+      const missing = vi.spyOn(swept.taskService, 'openMissingReviews').mockResolvedValue([]);
+      const taken = vi.fn((_repo: { name: string; fullName: string }, _pull: { number: number; head: { sha: string; ref: string } }) => take());
+      swept.scheduler.useUnheardPushes(taken);
+      return { ...swept, missing, taken };
+    }
+
+    it.each(['taken-up', 'waiting'] as const)('leaves a pull request the hook answered %s to it, for the next pass to settle on its new round', async (answer) => {
+      const { scheduler, taken, reviewStanding, missing, published } = hooked(async () => answer);
+
+      await scheduler.settleGates();
+
+      // Only the issue's pull request in Review is offered; the others are not settled at all.
+      expect(taken.mock.calls.map(([repo, pull]) => [repo, pull.number])).toEqual([[expect.objectContaining({ name: 'openadlc-testbed', fullName: 'janedoe/openadlc-testbed' }), 2]]);
+      expect(taken.mock.calls[0]![1]).toMatchObject({ head: { sha: 'abc123', ref: 'agent/openadlc-atlas-janedoe/1-issue-1' } });
+      expect(reviewStanding).not.toHaveBeenCalled();
+      expect(missing).not.toHaveBeenCalled();
+      expect(published).toEqual([]);
+    });
+
+    it('settles a pull request with nothing to take up as before', async () => {
+      const { scheduler, reviewStanding, missing, published } = hooked(async () => 'none');
+
+      await scheduler.settleGates();
+
+      expect(reviewStanding).toHaveBeenCalledTimes(1);
+      expect(missing).toHaveBeenCalledWith(expect.objectContaining({ prNumber: 2 }));
+      expect(published).toEqual([{ state: 'pending', description: 'waiting on openadlc-vega-janedoe' }]);
+    });
+
+    it('settles it as before when taking it up throws, and says so', async () => {
+      const { scheduler, reviewStanding } = hooked(async () => {
+        throw new Error('the database went away');
+      });
+
+      const actions = await scheduler.settleGates();
+
+      expect(actions).toContain('openadlc-testbed#2: a push with no delivery was not taken up: the database went away');
+      expect(reviewStanding).toHaveBeenCalledTimes(1);
+    });
+  });
 
   it('publishes a gate that passes now, and puts the pull request in the merge line', async () => {
     const { scheduler, published, entered } = sweep({
