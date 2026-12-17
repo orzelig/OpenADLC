@@ -1367,3 +1367,95 @@ describe('a delivery that never reached the bridge', () => {
     expect((await setup.status()).unreached).toBeNull();
   });
 });
+
+/**
+ * GitHub's newest delivery failed and was never sent again: a push that got a
+ * 502 while the tunnel was down, before the app was pointed at a new one. The
+ * address works, so the webhook check was green, and the push was lost.
+ */
+describe('a newest delivery that failed and was not sent again', () => {
+  const NOW = Date.parse('2026-10-20T09:00:00.000Z');
+  const at = (offsetMinutes: number): string => new Date(NOW + minutes(offsetMinutes)).toISOString();
+
+  it('is stranded when it failed before the app was pointed here, and not unreached', async () => {
+    const setup = await subject({ now: () => NOW });
+    await setup.configure({ mode: 'address', url: 'https://openadlc.example.com' });
+    DELIVERIES = [{ event: 'push', status_code: 502, delivered_at: at(-10), redelivery: false }];
+
+    const status = await setup.status();
+    expect(status.unreached).toBeNull();
+    expect(status.stranded).toMatchObject({ event: 'push', statusCode: 502, deliveredAt: at(-10) });
+  });
+
+  it('is stranded when the bridge answered it with a 500, which reached it', async () => {
+    const setup = await subject({ now: () => NOW });
+    await setup.configure({ mode: 'address', url: 'https://openadlc.example.com' });
+    DELIVERIES = [{ event: 'issues', action: 'opened', status_code: 500, delivered_at: at(40), redelivery: false }];
+
+    expect((await setup.status()).stranded).toMatchObject({ statusCode: 500 });
+  });
+
+  it('is not one that went through, a 4xx, or one unreached at this address', async () => {
+    const setup = await subject({ now: () => NOW });
+    await setup.configure({ mode: 'address', url: 'https://openadlc.example.com' });
+
+    DELIVERIES = [{ event: 'push', status_code: 202, delivered_at: at(-10), redelivery: true }];
+    expect((await setup.status()).stranded).toBeNull();
+    DELIVERIES = [{ event: 'push', status_code: 401, delivered_at: at(-10), redelivery: false }];
+    expect((await setup.status()).stranded).toBeNull();
+    DELIVERIES = [{ event: 'push', status_code: 502, delivered_at: at(40), redelivery: false }];
+    expect(await setup.status()).toMatchObject({ stranded: null, unreached: { statusCode: 502 } });
+  });
+});
+
+describe('a person pointing the app from the webhook step', () => {
+  it('has what failed at the old address sent again, once, after GitHub took the new one', async () => {
+    // Only the watch's revive asked for a redelivery pass: after a person's
+    // repoint, what failed waited for the next reconcile.
+    const setup = await subject();
+    let secretAtPass: string | undefined;
+    const then = vi.fn(async () => {
+      secretAtPass = SECRETS[HOOK_SECRET];
+      return null;
+    });
+    setup.useAfterPoint(then);
+
+    await setup.configure({ mode: 'address', url: 'https://openadlc.example.com' });
+
+    await vi.waitFor(() => expect(then).toHaveBeenCalledTimes(1));
+    expect(HOOK.url).toBe('https://openadlc.example.com/webhooks/github');
+    expect(secretAtPass).toBe('generated-secret');
+  });
+
+  it('asks for nothing when GitHub refused the address', async () => {
+    const setup = await subject({ api: fakeGitHub({ refuse: true }) });
+    const then = vi.fn(async () => null);
+    setup.useAfterPoint(then);
+
+    await expect(setup.configure({ mode: 'address', url: 'https://openadlc.example.com' })).rejects.toThrow(/422/);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(then).not.toHaveBeenCalled();
+  });
+
+  it('logs what the pass says, and a pass that throws does not fail the step', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const setup = await subject();
+      setup.useAfterPoint(async () => 'GitHub refused to redeliver push delivery 9 from 2026-12-16 10:05 UTC: 422; asked again at the next pass');
+      await setup.configure({ mode: 'address', url: 'https://openadlc.example.com' });
+      await vi.waitFor(() => expect(log).toHaveBeenCalledWith(expect.stringContaining('GitHub refused to redeliver push delivery 9')));
+
+      setup.useAfterPoint(async () => {
+        throw new Error('GitHub answered 503');
+      });
+      const status = await setup.configure({ mode: 'address', url: 'https://openadlc.example.com' });
+      expect(status.configured).toBe(true);
+      await vi.waitFor(() => expect(warn).toHaveBeenCalledWith(expect.stringContaining('GitHub answered 503')));
+    } finally {
+      log.mockRestore();
+      warn.mockRestore();
+    }
+  });
+});

@@ -1537,11 +1537,21 @@ task's session, rather than waiting for the role's next task
   under "Needs a person" on each pass, and its board follows GitHub's webhooks only.
 - **Failed deliveries are redelivered.** GitHub does not send a delivery again
   by itself when the bridge is down, its tunnel is, or the machine sleeps. When
-  the bridge starts, and on every reconcile, it asks GitHub for the app's
-  recent deliveries and has it send again each one that got no answer or a
-  5xx, up to three times each and within GitHub's three days
-  (`redeliverFailedSince`, `packages/github/src/app-hook.ts`). A gate answered
-  on GitHub during an outage is taken once the bridge is back.
+  the bridge starts, after every repoint of the app's hook (the watch's new
+  tunnel, and Configure on the webhook step, `WebhookSetup.useAfterPoint`),
+  and on every reconcile, it asks GitHub for the app's recent deliveries and
+  has it send again each one that got no answer or a 5xx, within GitHub's
+  three days (`redeliverFailedSince`, `packages/github/src/app-hook.ts`). One
+  is left alone once the bridge has answered three redeliveries of it (a 500
+  or 501); one that went to a dead address (no answer, or 502 and up,
+  `unreached`) does not count. The pass at start and after a repoint reads
+  all three days; a reconcile's reads back to the last pass. A redelivery
+  GitHub refuses is logged with the delivery and the HTTP status, and holds
+  the next pass's window at it, so it is asked for again
+  (`Scheduler.redeliverFailed`). A gate answered on GitHub during an outage is
+  taken once the bridge is back. GitHub's newest delivery, when it failed and
+  was not sent again, is a warning on the webhook check naming it
+  (docs/adr/0109-a-failed-delivery-is-asked-for-until-github-takes-it-and-a-stranded-one-is-a-warning.md).
 - **Work items** (docs/adr/0009-work-items.md) give every issue, pull
   request and console request a number of the install's own, never reused,
   and group what belongs together: a request with the issue intake files

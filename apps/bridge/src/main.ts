@@ -772,6 +772,9 @@ async function main(): Promise<void> {
   // Owns the tunnel it raises, so the tunnel dies with the bridge rather than
   // outliving it as an orphan pointing at a port nothing answers on.
   const webhookSetup = new WebhookSetup({ config });
+  // A person's repoint from the webhook step has GitHub send again what failed
+  // at the old address, as the watch's revive does (`afterRevival`).
+  webhookSetup.useAfterPoint(() => scheduler.redeliverFailed(Date.now(), { afterRepoint: true }));
   // Runs as the app, not as a bot: the admin-gated half of this is out of reach
   // of a collaborator's token. See `repo-setup.ts`.
   const repoSetup = new RepoSetup({
