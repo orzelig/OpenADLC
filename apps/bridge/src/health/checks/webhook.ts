@@ -271,6 +271,30 @@ export function webhookCheck(reader: WebhookReader): HealthCheck {
         ];
       }
 
+      // The address works, and GitHub's newest delivery still failed and was
+      // never sent again: a push that got a 502 while the tunnel was down.
+      // This said ✓ and the pull request it was for went unreviewed. A later
+      // attempt or delivery that went through replaces it as the newest, and
+      // one the bridge took after it says it came another way.
+      const stranded = status.stranded;
+      if (stranded && !(lastHeard && Date.parse(lastHeard) > Date.parse(stranded.deliveredAt))) {
+        const event = stranded.action ? `${stranded.event}.${stranded.action}` : stranded.event;
+        const answer = stranded.statusCode === 0 ? 'no answer' : String(stranded.statusCode);
+        return [
+          {
+            ok: false,
+            severity: 'warning',
+            title: 'A delivery GitHub could not make was not sent again',
+            detail:
+              `GitHub’s newest delivery, ${event} at ${utc(stranded.deliveredAt)}, got ${answer}, and it has not been sent again. ` +
+              'OpenADLC asks GitHub to redeliver it at each reconcile; the log says why GitHub refused. ' +
+              'To send it now, redeliver it from the app’s Advanced settings.',
+            action: status.settingsUrl ? { label: 'Open the app’s settings', url: status.settingsUrl } : STEP,
+            facts: { delivery: { event: stranded.event, action: stranded.action, deliveredAt: stranded.deliveredAt, statusCode: stranded.statusCode } },
+          },
+        ];
+      }
+
       if (status.hearing === 'heard' || hears) return [{ ok: true, fixed: 'GitHub is delivering again' }];
       if (status.hearing === 'never') {
         const fresh = newAddress(status, lastHeard);

@@ -1523,6 +1523,26 @@ task's session, rather than waiting for the role's next task
   or a race leaves one round; an opening that failed after its claim is
   finished by the next delivery or reconcile pass, on the same round
   (docs/adr/0077-a-pull-requests-first-round-is-claimed-once-by-its-delivery-or-by-reconcile.md).
+  A push is taken up once in the same way. Its `synchronize` and the gate
+  sweep's repair of a lost one both run under that lock, and whatever the
+  push came to is recorded as `review.head_taken_up`. That means approvals
+  standing, a round opened, a forbidden push, or a local-CI or conflict hold.
+  A redelivered push does nothing. Taken up means the newest head recorded,
+  not any head ever recorded, so a branch pushed back to an earlier head gets
+  its round again.
+- **A push no delivery brought is taken up by the gate sweep.** Before it
+  settles a pull request, the sweep compares its head on GitHub with the last
+  head taken up: the newest round, take-up or conflict resolution
+  (`Webhooks.pushUnheard`). On a new head, it runs the `synchronize` that never
+  came through the same handler, with `before` set to that last head, so the
+  diff comparison, conflict round, dismissals and holds all apply. Who pushed
+  is read from the branch's repository activity (`listBranchPushes`). If an
+  account that never authors pushed anywhere along the way, that account is
+  the pusher. While a builder works on the pull request the sweep waits, and
+  so it does, with the gate pending, while who pushed cannot be read. Without
+  this, the round stayed on the old head, every seat's task on it counted as
+  asked, and the gate waited on seats nobody asked
+  (docs/adr/0110-a-push-with-no-delivery-is-taken-up-by-the-gate-sweep.md).
 - **The reconciler** (every 15 minutes) compares GitHub with the board and
   repairs what a missed delivery left wrong: an issue never heard of, a stage
   changed by hand, a merge whose delivery never came (the issue GitHub closed
@@ -1537,11 +1557,21 @@ task's session, rather than waiting for the role's next task
   under "Needs a person" on each pass, and its board follows GitHub's webhooks only.
 - **Failed deliveries are redelivered.** GitHub does not send a delivery again
   by itself when the bridge is down, its tunnel is, or the machine sleeps. When
-  the bridge starts, and on every reconcile, it asks GitHub for the app's
-  recent deliveries and has it send again each one that got no answer or a
-  5xx, up to three times each and within GitHub's three days
-  (`redeliverFailedSince`, `packages/github/src/app-hook.ts`). A gate answered
-  on GitHub during an outage is taken once the bridge is back.
+  the bridge starts, after every repoint of the app's hook (the watch's new
+  tunnel, and Configure on the webhook step, `WebhookSetup.useAfterPoint`),
+  and on every reconcile, it asks GitHub for the app's recent deliveries and
+  has it send again each one that got no answer or a 5xx, within GitHub's
+  three days (`redeliverFailedSince`, `packages/github/src/app-hook.ts`). One
+  is left alone once the bridge has answered three redeliveries of it (a 500
+  or 501); one that went to a dead address (no answer, or 502 and up,
+  `unreached`) does not count. The pass at start and after a repoint reads
+  all three days; a reconcile's reads back to the last pass. A redelivery
+  GitHub refuses is logged with the delivery and the HTTP status, and holds
+  the next pass's window at it, so it is asked for again
+  (`Scheduler.redeliverFailed`). A gate answered on GitHub during an outage is
+  taken once the bridge is back. GitHub's newest delivery, when it failed and
+  was not sent again, is a warning on the webhook check naming it
+  (docs/adr/0109-a-failed-delivery-is-asked-for-until-github-takes-it-and-a-stranded-one-is-a-warning.md).
 - **Work items** (docs/adr/0009-work-items.md) give every issue, pull
   request and console request a number of the install's own, never reused,
   and group what belongs together: a request with the issue intake files

@@ -103,7 +103,7 @@ role alone before it has one (`botInWords`, `packages/shared/src/bot-words.ts`).
 | `hostd` | 2 min | OpenADLC’s host service is not answering | `openadlc up` on the machine OpenADLC runs on |
 | `hostd-driver` | 10 min | Tasks run on this machine as your user, not in containers (a warning) | `infra/local/build-bot-image.sh`, then `openadlc init --driver docker` and `openadlc down && openadlc up` |
 | `task-database` | 5 min | Tasks are starting without a database | Set `ports.taskdb` in `install.json` to a free port, then `openadlc down && openadlc up` while no task runs ([a port is already in use](#a-port-is-already-in-use)) |
-| `webhook` | 5 min | GitHub is not sending events to OpenADLC, and five others | [Webhooks do not arrive](#webhooks-do-not-arrive) |
+| `webhook` | 5 min | GitHub is not sending events to OpenADLC, and six others | [Webhooks do not arrive](#webhooks-do-not-arrive) |
 | `app-installed` | 15 min | The OpenADLC app is not installed on `<repo>` — or is private, so it cannot be; is suspended there; or is not given `<repo>` | The step on the card: install it on the account, make it public first ([more than one account](self-hosting.md#repositories-under-more-than-one-account)), unsuspend it, or add the repository on the installation's page |
 | `app-selection` | 60 min | The OpenADLC app is given all of `<organization>`’s repositories (a warning) | Choose **Only select repositories** on the installation's page and pick the ones the crew works in; set the organization's base permission to No permission and keep the bots out of teams ([more than one account](self-hosting.md#repositories-under-more-than-one-account)) |
 | `app-permissions` | 10 min | The OpenADLC app does not have “`<permission>`” | [GitHub answers 403](#github-answers-403-resource-not-accessible-by-integration) |
@@ -1001,6 +1001,7 @@ happened on GitHub that nothing was delivered for. Its step is
 | OpenADLC refuses what GitHub delivers | GitHub signs with a secret OpenADLC does not hold (401); set it up again on the step |
 | GitHub is not sending events to OpenADLC | Open the app's settings and turn on **Active** under Webhook |
 | GitHub has not delivered to the new address yet | A warning, not a blocking card: nothing needs doing. OpenADLC raised a new tunnel, the app points at it and it answers (or OpenADLC is still trying it), and GitHub has not sent anything there yet. It clears with GitHub's first delivery, which the next comment, review or push sends |
+| A delivery GitHub could not make was not sent again | A warning: the address works, but GitHub's newest delivery got a 5xx or no answer and was never sent again. See [a failed delivery was not sent again](#a-failed-delivery-was-not-sent-again) |
 
 **GitHub is not sending events to OpenADLC** is the one switch no API reaches: an app created before the install had
 an address is created with its webhook off, and everything OpenADLC can set is then
@@ -1037,6 +1038,65 @@ the reason and tried again on the next pass. So is one whose opening was
 delivered but failed part way, after its round was recorded and before its
 seats were asked (a GitHub error, or the bridge stopping): GitHub's
 redelivery, or the next pass, finishes it on the round already recorded.
+
+A crew pull request's new head with no review, while the gate says it waits on
+seats that reviewed an earlier head, is a push whose `synchronize` never came.
+The gate sweep takes it up on its next pass, within a few minutes, as the
+push that was lost (`pushUnheard`,
+docs/adr/0110-a-push-with-no-delivery-is-taken-up-by-the-gate-sweep.md). In
+the bridge's log:
+
+- `<sha> was pushed with no synchronize delivery (last taken up <sha>, pushed by <login>); taken up as its push`:
+  it was handled as the delivery would have been. Its round was opened, the
+  approvals stood on a diff that did not change, or it was held for its local
+  CI or a conflict. The audit log records `review.push_unheard`.
+- `<sha> was pushed with no synchronize delivery; not taken up yet: the builder's … is running`:
+  its builder is working on the pull request. Its pushes come as deliveries,
+  and the head it leaves is taken up once it ends.
+- `<sha> was pushed with no delivery, and who pushed it could not be read from GitHub; the gate sweep asks again`,
+  which is also the gate's description: the branch's repository activity
+  could not be read, or named no pusher. The pull request waits rather than
+  be reviewed without knowing whether a reviewer pushed. Check that the
+  automation account can read the repository. Each pass asks again.
+- `<sha> was pushed with no delivery, and GitHub's activity does not reach back to <sha>; who pushed it could not be read`,
+  also the gate's description: the activity was read, but its pushes do not
+  lead from the last head taken up to the head. GitHub lists only the newest
+  hundred entries, so more pushes than that while deliveries were lost never
+  connect. Asking again does not help: a person checks who pushed, and a new
+  push whose delivery arrives takes the branch up from there.
+- `<sha> was already taken up; this push is not handled again`: a delivery,
+  or a redelivery, came for the head that was handled last. Nothing is
+  wrong. A push back to an earlier head is not this: it is handled again.
+
+### A failed delivery was not sent again
+
+**What you see.** The webhook card says **A delivery GitHub could not make was
+not sent again**, naming the delivery: `GitHub’s newest delivery, push at
+2026-12-16 10:05 UTC, got 502, and it has not been sent again.` A pull request
+may sit unreviewed after a push. The bridge's log may say:
+
+```
+GitHub refused to redeliver push delivery 123456 from 2026-12-16 10:05 UTC: 422 …; asked again at the next pass
+```
+
+**What it means.** GitHub does not send a failed delivery again by itself.
+The bridge asks it to, for every delivery from GitHub's last three days that
+got a 5xx or no answer and never went through: at start, after every
+repoint (the watch's new tunnel, or Configure on the webhook step), and on
+every reconcile (`redeliverFailedSince`, `packages/github/src/app-hook.ts`).
+When GitHub refuses an ask, the log line above names the delivery and
+GitHub's HTTP status (`no answer` when GitHub did not answer), and the next
+pass asks again. A delivery is left alone once the bridge itself has answered
+three redeliveries of it with a 500; a redelivery that went to a dead address
+does not count. The card is GitHub's newest delivery, when it failed before
+the address GitHub has now, or the bridge answered it with a 500
+(docs/adr/0109-a-failed-delivery-is-asked-for-until-github-takes-it-and-a-stranded-one-is-a-warning.md).
+
+**What to do.** Read the status on the log line. A 422 usually means the
+delivery is past what GitHub will send again. To send it now, open the app's
+settings (the card's button), **Advanced** → **Recent Deliveries**, and press
+**Redeliver** on it. The card clears once that attempt goes through, a later
+delivery does, or the bridge takes any delivery after it.
 
 ## A service stopped, or keeps stopping
 

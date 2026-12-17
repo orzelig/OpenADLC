@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { DEFAULT_DELIVERY_RULES, type TaskState } from '@openadlc/shared';
+import type { RedeliveryPass, RefusedRedelivery } from '@openadlc/github';
 import { DEFAULT_INTERVALS } from './job-timer.js';
 import {
   attentionIn,
@@ -1557,12 +1558,26 @@ describe('reconciling', () => {
   describe('and redelivering what GitHub could not deliver', () => {
     const reconciling = () => new Scheduler({} as never, {} as never, {} as never, { run: async () => [] } as never, {} as never, {} as never, {} as never, null);
 
-    it('says how many it redelivered, reading back first to the last delivery taken, then to its own last pass', async () => {
+    const passOf = (asked: number[], refused: RefusedRedelivery[] = []): RedeliveryPass => ({ asked, refused });
+    const refusal = (id: number, deliveredAt: string, status = 422): RefusedRedelivery => ({
+      id,
+      guid: `guid-${id}`,
+      event: 'issue_comment',
+      action: 'created',
+      deliveredAt,
+      status,
+      message: 'Validation Failed',
+    });
+
+    it('says how many it redelivered, reading GitHub’s three days first, whatever the bridge last took, then back to its own last pass', async () => {
+      // Read back only to the last delivery taken, a failure older than one
+      // delivery that went through, after a repoint and before a restart,
+      // was outside the first pass's window.
       const scheduler = reconciling();
       const asked: number[] = [];
       scheduler.useRedelivery(async (since) => {
         asked.push(since);
-        return [11, 12];
+        return passOf([11, 12]);
       });
 
       const first = await scheduler.run('reconcile');
@@ -1570,9 +1585,106 @@ describe('reconciling', () => {
       await scheduler.run('reconcile');
 
       expect(first.actions).toContain('redelivered 2 webhook deliveries GitHub recorded as failed');
-      expect(asked[0]).toBe(Date.parse('2026-10-04T11:00:00.000Z') - 60_000);
+      expect(asked[0]).toBe(0);
       expect(asked[1]).toBeLessThanOrEqual(startedSecond - 60_000);
       expect(asked[1]).toBeGreaterThan(Date.parse('2026-10-04T11:00:00.000Z'));
+    });
+
+    it('says which delivery GitHub refused to send again, and holds the window there until a pass has none', async () => {
+      // The refusal was swallowed and the window moved past it: no later
+      // pass read that delivery again, and the log said nothing.
+      const scheduler = reconciling();
+      const asked: number[] = [];
+      const refusedAt = new Date(Date.now() - 30 * 60_000).toISOString();
+      const answers = [passOf([7], [refusal(3, refusedAt)]), passOf([3]), passOf([])];
+      scheduler.useRedelivery(async (since) => {
+        asked.push(since);
+        return answers.shift() ?? passOf([]);
+      });
+
+      const first = await scheduler.run('reconcile');
+      await scheduler.run('reconcile');
+      const startedThird = Date.now();
+      await scheduler.run('reconcile');
+
+      const line = first.actions.find((action) => /GitHub refused to redeliver/.test(action));
+      expect(line).toBe(
+        `redelivered 1 webhook delivery GitHub recorded as failed; GitHub refused to redeliver issue_comment.created delivery 3 from ${refusedAt.slice(0, 16).replace('T', ' ')} UTC: 422 Validation Failed; asked again at the next pass`,
+      );
+      expect(asked[1]).toBe(Date.parse(refusedAt) - 60_000);
+      expect(asked[2]).toBeGreaterThan(Date.parse(refusedAt));
+      expect(asked[2]).toBeLessThanOrEqual(startedThird - 60_000);
+    });
+
+    it('says a refusal that got no answer as such', async () => {
+      const scheduler = reconciling();
+      scheduler.useRedelivery(async () => passOf([], [{ ...refusal(9, '2026-12-16T10:05:00.000Z', 0), event: 'push', action: null, message: 'fetch failed' }]));
+      expect(await scheduler.redeliverFailed()).toBe(
+        'GitHub refused to redeliver push delivery 9 from 2026-12-16 10:05 UTC: no answer fetch failed; asked again at the next pass',
+      );
+    });
+
+    it('after a repoint, asks for every newest delivery that got a 502, and asks again for one GitHub refused at the next pass', async () => {
+      // A tunnel down from one day to the next: the push, synchronize,
+      // comment and label deliveries all got 502, each with redeliveries to
+      // the dead address, and none was sent again after the repoint.
+      const { generateKeyPairSync } = await import('node:crypto');
+      const { redeliverFailedSince } = await import('@openadlc/github');
+      const { GitHubApiError } = await import('@openadlc/github');
+      const { privateKey } = generateKeyPairSync('rsa', {
+        modulusLength: 2048,
+        publicKeyEncoding: { type: 'spki', format: 'pem' },
+        privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+      });
+      const now = Date.now();
+      const at = (minutesAgo: number) => new Date(now - minutesAgo * 60_000).toISOString();
+      const listed = [
+        { id: 14, guid: 'g-push', event: 'push', action: null, status_code: 502, delivered_at: at(5), redelivery: true },
+        { id: 13, guid: 'g-sync', event: 'pull_request', action: 'synchronize', status_code: 502, delivered_at: at(6), redelivery: true },
+        { id: 12, guid: 'g-push', event: 'push', action: null, status_code: 502, delivered_at: at(20), redelivery: true },
+        { id: 11, guid: 'g-push', event: 'push', action: null, status_code: 502, delivered_at: at(40), redelivery: true },
+        { id: 10, guid: 'g-comment', event: 'issue_comment', action: 'created', status_code: 502, delivered_at: at(60) },
+        { id: 9, guid: 'g-label', event: 'issues', action: 'labeled', status_code: 502, delivered_at: at(61) },
+        { id: 8, guid: 'g-sync', event: 'pull_request', action: 'synchronize', status_code: 502, delivered_at: at(62) },
+        { id: 7, guid: 'g-push', event: 'push', action: null, status_code: 502, delivered_at: at(63) },
+        { id: 6, guid: 'g-old', event: 'ping', action: null, status_code: 200, delivered_at: at(24 * 60) },
+      ];
+      const posted: number[] = [];
+      let refuseComment = true;
+      const api = {
+        request: async <T>(method: string, path: string): Promise<T> => {
+          if (method !== 'POST') return [] as T;
+          const id = Number(/deliveries\/(\d+)\/attempts/.exec(path)?.[1]);
+          posted.push(id);
+          if (id === 10 && refuseComment) {
+            refuseComment = false;
+            throw new GitHubApiError(502, path, 'Bad Gateway');
+          }
+          return {} as T;
+        },
+        page: async <T>(path: string): Promise<{ items: T; next: string | null }> => {
+          // GitHub lists newest first, and nothing older than the floor matters.
+          void path;
+          return { items: listed as T, next: null };
+        },
+      };
+      const scheduler = reconciling();
+      const asked: number[] = [];
+      scheduler.useRedelivery(async (since) => {
+        asked.push(since);
+        return redeliverFailedSince(api, { clientId: 'Iv23liTEST', privateKey }, since);
+      });
+
+      const line = await scheduler.redeliverFailed(now, { afterRepoint: true });
+
+      expect(posted.sort((a, b) => a - b)).toEqual([9, 10, 13, 14]);
+      expect(line).toContain('redelivered 3 webhook deliveries GitHub recorded as failed');
+      expect(line).toContain(`GitHub refused to redeliver issue_comment.created delivery 10 from ${at(60).slice(0, 16).replace('T', ' ')} UTC: 502`);
+
+      posted.length = 0;
+      await scheduler.redeliverFailed();
+      expect(asked[1]).toBe(Date.parse(at(60)) - 60_000);
+      expect(posted).toContain(10);
     });
 
     it('says it could not, and still reconciles, when GitHub cannot be asked; the next pass reads the same stretch', async () => {
@@ -1601,7 +1713,7 @@ describe('reconciling', () => {
       scheduler.useRedelivery(async (since) => {
         passes.push(since);
         if (passes.length === 1) await new Promise<void>((resolve) => (release = resolve));
-        return [passes.length];
+        return passOf([passes.length]);
       });
 
       const going = scheduler.redeliverFailed();
@@ -1619,7 +1731,7 @@ describe('reconciling', () => {
       scheduler.useRedelivery(async () => null);
       expect((await scheduler.run('reconcile')).actions.filter((line) => /redeliver/.test(line))).toEqual([]);
 
-      scheduler.useRedelivery(async () => []);
+      scheduler.useRedelivery(async () => passOf([]));
       expect((await scheduler.run('reconcile')).actions.filter((line) => /redeliver/.test(line))).toEqual([]);
     });
   });
@@ -1741,12 +1853,20 @@ describe('the gates of pull requests in review, worked out again', () => {
             ]
           : { statuses: options.standing ? [{ context: 'review-gate', ...options.standing }] : [] },
     };
+    const reviewStanding = vi.fn(async () => ({
+      gate: options.gate,
+      decision: { lead: 'openadlc-sydney-janedoe', reviewers: [], approvers: [] },
+      posted: [],
+      approved: options.approved ?? [],
+      leadDue: null,
+    }));
+    const taskService = new TaskService({} as never, {} as never, {} as never);
     const scheduler = new Scheduler(
       { automationBot: 'flow' } as never,
       {} as never,
       {
         actors: { asBot: async () => github },
-        reviewStanding: async () => ({ gate: options.gate, decision: { lead: 'openadlc-sydney-janedoe', reviewers: [], approvers: [] }, posted: [], approved: options.approved ?? [], leadDue: null }),
+        reviewStanding,
         setReviewGate: async (input: { state: string; description: string }) => {
           published.push({ state: input.state, description: input.description });
           return { state: input.state, description: input.description };
@@ -1759,10 +1879,54 @@ describe('the gates of pull requests in review, worked out again', () => {
           entered.push(input);
         },
       } as never,
-      new TaskService({} as never, {} as never, {} as never) as never,
+      taskService as never,
     );
-    return { scheduler, published, entered };
+    return { scheduler, published, entered, reviewStanding, taskService };
   }
+
+  describe('a head whose synchronize was never delivered (#444)', () => {
+    function hooked(take: () => Promise<'taken-up' | 'waiting' | 'none'>) {
+      const swept = sweep({ standing: null, gate: { state: 'pending', description: 'waiting on openadlc-vega-janedoe' } });
+      const missing = vi.spyOn(swept.taskService, 'openMissingReviews').mockResolvedValue([]);
+      const taken = vi.fn((_repo: { name: string; fullName: string }, _pull: { number: number; head: { sha: string; ref: string } }) => take());
+      swept.scheduler.useUnheardPushes(taken);
+      return { ...swept, missing, taken };
+    }
+
+    it.each(['taken-up', 'waiting'] as const)('leaves a pull request the hook answered %s to it, for the next pass to settle on its new round', async (answer) => {
+      const { scheduler, taken, reviewStanding, missing, published } = hooked(async () => answer);
+
+      await scheduler.settleGates();
+
+      // Only the issue's pull request in Review is offered; the others are not settled at all.
+      expect(taken.mock.calls.map(([repo, pull]) => [repo, pull.number])).toEqual([[expect.objectContaining({ name: 'openadlc-testbed', fullName: 'janedoe/openadlc-testbed' }), 2]]);
+      expect(taken.mock.calls[0]![1]).toMatchObject({ head: { sha: 'abc123', ref: 'agent/openadlc-atlas-janedoe/1-issue-1' } });
+      expect(reviewStanding).not.toHaveBeenCalled();
+      expect(missing).not.toHaveBeenCalled();
+      expect(published).toEqual([]);
+    });
+
+    it('settles a pull request with nothing to take up as before', async () => {
+      const { scheduler, reviewStanding, missing, published } = hooked(async () => 'none');
+
+      await scheduler.settleGates();
+
+      expect(reviewStanding).toHaveBeenCalledTimes(1);
+      expect(missing).toHaveBeenCalledWith(expect.objectContaining({ prNumber: 2 }));
+      expect(published).toEqual([{ state: 'pending', description: 'waiting on openadlc-vega-janedoe' }]);
+    });
+
+    it('settles it as before when taking it up throws, and says so', async () => {
+      const { scheduler, reviewStanding } = hooked(async () => {
+        throw new Error('the database went away');
+      });
+
+      const actions = await scheduler.settleGates();
+
+      expect(actions).toContain('openadlc-testbed#2: a push with no delivery was not taken up: the database went away');
+      expect(reviewStanding).toHaveBeenCalledTimes(1);
+    });
+  });
 
   it('publishes a gate that passes now, and puts the pull request in the merge line', async () => {
     const { scheduler, published, entered } = sweep({

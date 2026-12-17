@@ -60,6 +60,7 @@ function webhookStatus(partial: Partial<WebhookStatus> = {}): WebhookStatus {
     github: { url: 'https://openadlc.example.com/webhooks/github', secretSet: true },
     lastDelivery: null,
     unreached: null,
+    stranded: null,
     revived: null,
     watch: { keeps: false, answered: false, failingSince: null, held: null, notBefore: null },
     stale: false,
@@ -269,6 +270,52 @@ describe('GitHub delivering to the bridge', () => {
       const detail = detailOf(await webhookAnswer(tunnelled({ stale: true, tunnel: { running: false, url: '', since: null, detail: '' } })));
       expect(detail).toContain('cloudflared, which served https://calm-badger-42.trycloudflare.com, has stopped');
       expect(detail).toContain('OpenADLC raises a new tunnel within a minute or two');
+    });
+  });
+
+  /**
+   * A push got a 502 while the tunnel was down, the app was pointed at a new
+   * one, and it was never sent again. The address worked, so this said ✓,
+   * and the pull request the push was for went unreviewed.
+   */
+  describe('when GitHub’s newest delivery failed before the repoint and was not sent again', () => {
+    const push = { event: 'push', action: null, statusCode: 502, deliveredAt: minutesAgo(90), redelivery: false };
+    const stranded = (partial: Partial<WebhookStatus> = {}) =>
+      webhookStatus({ ready: true, hearing: 'heard', lastDelivery: push, stranded: push, ...partial });
+    const detailOf = (answer: Awaited<ReturnType<typeof webhookAnswer>>): string => (answer && 'detail' in answer ? answer.detail : '');
+
+    it('warns, naming the delivery, its time and status, and that it was not sent again', async () => {
+      const answer = await webhookAnswer(stranded(), minutesAgo(24 * 60));
+
+      expect(answer).toMatchObject({
+        ok: false,
+        severity: 'warning',
+        title: 'A delivery GitHub could not make was not sent again',
+        action: { url: 'https://github.com/settings/apps/openadlc-janedoe' },
+        facts: { delivery: { event: 'push', action: null, deliveredAt: minutesAgo(90), statusCode: 502 } },
+      });
+      const detail = detailOf(answer);
+      expect(detail).toContain('push at 2026-09-25 10:30 UTC');
+      expect(detail).toContain('got 502');
+      expect(detail).toContain('it has not been sent again');
+    });
+
+    it('names the action, and a delivery that got no answer', async () => {
+      const comment = { ...push, event: 'issue_comment', action: 'created', statusCode: 0 };
+      const detail = detailOf(await webhookAnswer(stranded({ lastDelivery: comment, stranded: comment })));
+      expect(detail).toContain('issue_comment.created at 2026-09-25 10:30 UTC, got no answer');
+    });
+
+    it('clears once the newest attempt went through, or the bridge took a delivery after it', async () => {
+      const sent = { ...push, statusCode: 202, deliveredAt: minutesAgo(5), redelivery: true };
+      expect(await webhookAnswer(stranded({ lastDelivery: sent, stranded: null }), minutesAgo(5))).toEqual({ ok: true, fixed: 'GitHub is delivering again' });
+      expect(await webhookAnswer(stranded(), minutesAgo(10))).toEqual({ ok: true, fixed: 'GitHub is delivering again' });
+    });
+
+    it('leaves a newest delivery to this address that never arrived to the blocking card', async () => {
+      const dead = { ...push, deliveredAt: minutesAgo(3) };
+      const answer = await webhookAnswer(webhookStatus({ hearing: 'heard', lastDelivery: dead, unreached: dead, stranded: null }));
+      expect(answer).toMatchObject({ ok: false, severity: 'blocking', title: 'GitHub cannot reach this bridge' });
     });
   });
 
