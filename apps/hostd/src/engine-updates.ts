@@ -19,6 +19,7 @@ import {
 } from '@openadlc/shared';
 import { containerBaseEnv, CONTAINER_TOOL_DIRS } from './drivers/base-env.js';
 import { probeNetworkArgs } from './drivers/docker.js';
+import { commandProver, type CommandProof } from './engine-proof.js';
 import type { ObservedSession } from './drivers/types.js';
 import { ensureLoginDir, hasLogin, lastWords, type LoginAccount, type PresentedCredential } from './logins.js';
 import type { SessionModel, TaskModelAccount } from './model-resolution.js';
@@ -53,8 +54,10 @@ import { taskModelChooser } from './task-runner.js';
  *    three engines happened to have versions due that day (#194).
  * 3. A candidate, built by the same script under the `candidate` tag.
  * 4. The candidate proved the way a task uses it: each CLI resolves on the
- *    PATH a session gets and says the version it was built with, and every
- *    model the crew is assigned is called once, from the candidate, with the
+ *    PATH a session gets and says the version it was built with; each engine
+ *    the crew uses runs one allowed command through its own adapter and
+ *    approval, against a stand-in model (`engine-proof.ts`); and every model
+ *    the crew is assigned is called once, from the candidate, with the
  *    credential a task on it would present. Any failure discards it.
  * 5. The swap: the image in use becomes `previous`, the candidate `latest`.
  *    A task's computer is made from the image when the task starts, so the
@@ -761,6 +764,11 @@ export interface EngineUpdaterOptions {
     credential: PresentedCredential;
     env?: Record<string, string>;
   }) => Promise<AccountCheck>;
+  /**
+   * One allowed command through an engine's own adapter, from the candidate,
+   * against a stand-in model: `engine-proof.ts`. A test answers for it.
+   */
+  proveCommand?: CommandProof;
   /** Drains what still runs the old image and nothing needs; see `DockerDriver.refreshComputers`. */
   refresh: () => Promise<{ refreshed: string[]; deferred: string[] }>;
   now?: () => Date;
@@ -795,6 +803,7 @@ export class EngineUpdater {
   private readonly now: () => Date;
   private readonly prefix: string;
   private readonly log: (line: string) => void;
+  private readonly proveCommand: CommandProof;
   private current: { startedAt: string; trigger: string; done: Promise<EngineUpdateResult> } | null = null;
   private rolling: Promise<EngineUpdateResult> | null = null;
   private last: EngineUpdateResult | null = null;
@@ -806,6 +815,7 @@ export class EngineUpdater {
     this.now = options.now ?? (() => new Date());
     this.prefix = options.containerPrefix ?? engineContainerPrefix(null);
     this.log = options.log ?? ((line) => console.log(line));
+    this.proveCommand = options.proveCommand ?? commandProver();
   }
 
   /** Why this hostd cannot update the bot image, or null when it can. */
@@ -1080,8 +1090,14 @@ export class EngineUpdater {
         return failed(`the candidate did not build: ${lastWords(`${built.stdout}\n${built.stderr}`) || `the script exited ${built.code}`}`);
       }
 
+      // Each step only once nothing before it failed: a CLI that is not there
+      // runs no command, and an engine that refuses its command is not worth
+      // a billed call. A skipped check (grok's command) fails nothing.
+      const clean = (): boolean => !checks.some((check) => check.state === 'failed');
+      const choose = this.options.chooseModelFor(tags.candidate);
       checks.push(...(await this.checkClis(tags.candidate, plan.targets)));
-      if (checks.every((check) => check.state === 'passed')) checks.push(...(await this.checkModels(tags.candidate)));
+      if (clean()) checks.push(...(await this.checkCommands(tags.candidate, plan.targets, choose)));
+      if (clean()) checks.push(...(await this.checkModels(tags.candidate, choose)));
       const refused = checks.filter((check) => check.state === 'failed');
       if (refused.length > 0) return failed(refused.map((check) => check.detail).join('; '), checks);
 
@@ -1268,14 +1284,57 @@ export class EngineUpdater {
   }
 
   /**
+   * One allowed command per engine the crew uses, run through that engine's
+   * own adapter and approval from the candidate (`engine-proof.ts`): once per
+   * engine, not per model or account, since the approval path is the CLI's
+   * and the adapter's, and a stand-in answers for every model. The model
+   * given is the one the engine's first seat resolves, so the CLI offers the
+   * tools it offers a task on that model.
+   */
+  private async checkCommands(
+    image: string,
+    targets: Record<string, string>,
+    choose: (bot: CrewBot) => Promise<SessionModel>,
+  ): Promise<EngineUpdateCheck[]> {
+    const engines = new Map<EngineCli, CrewBot[]>();
+    for (const bot of await this.options.crew()) {
+      const cli = ENGINE_CLI[bot.engine];
+      if (!cli) continue;
+      engines.set(cli, [...(engines.get(cli) ?? []), bot]);
+    }
+    const checks: EngineUpdateCheck[] = [];
+    for (const [cli, bots] of engines) {
+      const first = bots[0] as CrewBot;
+      const model = cli === 'grok' ? first.model : await choose(first).then((choice) => choice.model, () => first.model);
+      const check = { kind: 'command' as const, cli, bots: bots.map((bot) => bot.name) };
+      try {
+        const verdict = await this.proveCommand({
+          cli,
+          image,
+          model,
+          version: targets[ENGINE_PACKAGES[cli]] ?? null,
+          name: `${this.prefix}-command-${cli}`,
+        });
+        checks.push({ ...check, ...verdict });
+      } catch (error) {
+        checks.push({
+          ...check,
+          state: 'failed',
+          detail: `${cli} could not be asked to run a command: ${error instanceof Error ? error.message : error}`,
+        });
+      }
+    }
+    return checks;
+  }
+
+  /**
    * One real call per distinct engine, account and model the crew is
    * assigned, from the candidate, with the credential a task on it presents.
    * The model is the one a task would resolve — `newest:opus` is whatever it
    * names today — because a model a CLI version refuses is the failure this
    * exists to catch before a task does.
    */
-  private async checkModels(image: string): Promise<EngineUpdateCheck[]> {
-    const choose = this.options.chooseModelFor(image);
+  private async checkModels(image: string, choose: (bot: CrewBot) => Promise<SessionModel>): Promise<EngineUpdateCheck[]> {
     const checks: EngineUpdateCheck[] = [];
     const groups = new Map<
       string,
