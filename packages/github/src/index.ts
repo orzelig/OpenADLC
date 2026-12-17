@@ -11,5 +11,6 @@ export * from './templates.js';
 export * from './invitations.js';
 export * from './app-auth.js';
 export * from './app-hook.js';
+export * from './exact-json.js';
 export * from './reviewers.js';
 export * from './repo-config.js';

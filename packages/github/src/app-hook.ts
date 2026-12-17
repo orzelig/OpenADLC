@@ -112,13 +112,31 @@ export async function redeliverLatestFailure(
   const token = appJwt(credentials, now);
   const raw = await api.request<unknown>('GET', '/app/hook/deliveries?per_page=1', token);
   const newest = (Array.isArray(raw) ? raw[0] : undefined) as { id?: unknown; status_code?: unknown } | undefined;
-  if (!newest || typeof newest.id !== 'number') return false;
+  const id = newest ? deliveryId(newest.id) : null;
+  if (!newest || id === null) return false;
 
   const code = typeof newest.status_code === 'number' ? newest.status_code : 0;
   if (code >= 200 && code < 300) return false;
 
-  await api.request('POST', `/app/hook/deliveries/${newest.id}/attempts`, token);
+  await api.request('POST', `/app/hook/deliveries/${id}/attempts`, token);
   return true;
+}
+
+/**
+ * A webhook delivery's id as its decimal digits, or null for one that cannot
+ * be named exactly.
+ *
+ * GitHub's delivery ids (about 3.86e18) are past `Number.MAX_SAFE_INTEGER`.
+ * Read into a number they were rounded, and the bridge asked GitHub to
+ * redeliver deliveries that did not exist: 48 of 48 asks came back 404 (#447).
+ * The app's client keeps such an id as its digits (`parseGitHubJson`); a safe
+ * integer is turned into its digits here. A number that is not a safe integer
+ * was rounded on its way in, and is not an id of anything.
+ */
+function deliveryId(raw: unknown): string | null {
+  if (typeof raw === 'string') return /^\d+$/.test(raw) ? raw : null;
+  if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw > 0) return String(raw);
+  return null;
 }
 
 /** How far back GitHub keeps deliveries it can redeliver: three days. */
@@ -154,7 +172,10 @@ export function deliveryFailed(statusCode: number): boolean {
 const DELIVERY_PAGES = 100;
 
 interface RawDelivery {
-  id: number;
+  /** Null when the id reached OpenADLC rounded: kept, so the window holds at it, and never asked for. */
+  id: string | null;
+  /** The id as it arrived, for the log when it cannot be asked for. */
+  shownId: string;
   guid: string;
   event: string;
   action: string | null;
@@ -166,11 +187,16 @@ interface RawDelivery {
 function asRawDelivery(raw: unknown): RawDelivery | null {
   if (!raw || typeof raw !== 'object') return null;
   const entry = raw as Record<string, unknown>;
-  if (typeof entry.id !== 'number' || typeof entry.guid !== 'string' || typeof entry.delivered_at !== 'string') return null;
+  // A rounded id is kept rather than dropped: a dropped delivery lets the
+  // caller's window move past it, and nothing would ask for it again (#443).
+  const id = deliveryId(entry.id);
+  const rounded = id === null && typeof entry.id === 'number' && Number.isInteger(entry.id) && entry.id > 0;
+  if ((id === null && !rounded) || typeof entry.guid !== 'string' || typeof entry.delivered_at !== 'string') return null;
   const deliveredAt = Date.parse(entry.delivered_at);
   if (Number.isNaN(deliveredAt)) return null;
   return {
-    id: entry.id,
+    id,
+    shownId: id ?? String(entry.id),
     guid: entry.guid,
     event: typeof entry.event === 'string' ? entry.event : 'unknown',
     action: typeof entry.action === 'string' ? entry.action : null,
@@ -182,8 +208,8 @@ function asRawDelivery(raw: unknown): RawDelivery | null {
 
 /** A delivery GitHub would not send again when asked, named so the log can say which. */
 export interface RefusedRedelivery {
-  /** The attempt that was asked for again. */
-  id: number;
+  /** The attempt that was asked for again, as its decimal digits. */
+  id: string;
   guid: string;
   event: string;
   action: string | null;
@@ -197,7 +223,8 @@ export interface RefusedRedelivery {
 
 /** What one pass asked GitHub to send again, and what GitHub would not. */
 export interface RedeliveryPass {
-  asked: number[];
+  /** The ids asked for, as their decimal digits. */
+  asked: string[];
   refused: RefusedRedelivery[];
 }
 
@@ -259,20 +286,28 @@ export async function redeliverFailedSince(
     // One that GitHub will not send again (gone past its window since it was
     // listed) does not stop the rest, and is said: swallowed, the caller moved
     // its window past it and nothing ever asked for it again.
+    const refuse = (status: number, message: string) =>
+      pass.refused.push({
+        id: newest.shownId,
+        guid: newest.guid,
+        event: newest.event,
+        action: newest.action,
+        deliveredAt: new Date(newest.deliveredAt).toISOString(),
+        status,
+        message: message.slice(0, 200),
+      });
+    // A rounded id names another delivery, or none: GitHub answered 404 to
+    // every one asked for (#447). Said as refused, so the window holds.
+    if (newest.id === null) {
+      refuse(0, 'its id reached OpenADLC rounded, so it was not asked for');
+      continue;
+    }
     try {
       await api.request('POST', `/app/hook/deliveries/${newest.id}/attempts`, token);
       pass.asked.push(newest.id);
     } catch (error) {
       const status = (error as { status?: unknown } | null)?.status;
-      pass.refused.push({
-        id: newest.id,
-        guid: newest.guid,
-        event: newest.event,
-        action: newest.action,
-        deliveredAt: new Date(newest.deliveredAt).toISOString(),
-        status: typeof status === 'number' ? status : 0,
-        message: (error instanceof Error ? error.message : String(error)).slice(0, 200),
-      });
+      refuse(typeof status === 'number' ? status : 0, error instanceof Error ? error.message : String(error));
     }
   }
   return pass;
