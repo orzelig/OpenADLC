@@ -1039,6 +1039,35 @@ delivered but failed part way, after its round was recorded and before its
 seats were asked (a GitHub error, or the bridge stopping): GitHub's
 redelivery, or the next pass, finishes it on the round already recorded.
 
+A crew pull request's new head with no review, while the gate says it waits on
+seats that reviewed an earlier head, is a push whose `synchronize` never came.
+The gate sweep takes it up on its next pass, within a few minutes, as the
+push that was lost (`pushUnheard`,
+docs/adr/0110-a-push-with-no-delivery-is-taken-up-by-the-gate-sweep.md). In
+the bridge's log:
+
+- `<sha> was pushed with no synchronize delivery (last taken up <sha>, pushed by <login>); taken up as its push`:
+  it was handled as the delivery would have been. Its round was opened, the
+  approvals stood on a diff that did not change, or it was held for its local
+  CI or a conflict. The audit log records `review.push_unheard`.
+- `<sha> was pushed with no synchronize delivery; not taken up yet: the builder's … is running`:
+  its builder is working on the pull request. Its pushes come as deliveries,
+  and the head it leaves is taken up once it ends.
+- `<sha> was pushed with no delivery, and who pushed it could not be read from GitHub; the gate sweep asks again`,
+  which is also the gate's description: the branch's repository activity
+  could not be read, or named no pusher. The pull request waits rather than
+  be reviewed without knowing whether a reviewer pushed. Check that the
+  automation account can read the repository. Each pass asks again.
+- `<sha> was pushed with no delivery, and GitHub's activity does not reach back to <sha>; who pushed it could not be read`,
+  also the gate's description: the activity was read, but its pushes do not
+  lead from the last head taken up to the head. GitHub lists only the newest
+  hundred entries, so more pushes than that while deliveries were lost never
+  connect. Asking again does not help: a person checks who pushed, and a new
+  push whose delivery arrives takes the branch up from there.
+- `<sha> was already taken up; this push is not handled again`: a delivery,
+  or a redelivery, came for the head that was handled last. Nothing is
+  wrong. A push back to an earlier head is not this: it is handled again.
+
 ### A failed delivery was not sent again
 
 **What you see.** The webhook card says **A delivery GitHub could not make was
