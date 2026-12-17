@@ -96,7 +96,7 @@ vi.mock('@openadlc/db', () => ({
   repos: { listRepos: vi.fn(async () => [{ name: 'api', fullName: 'acme/api' }]) },
 }));
 
-import { InvitationService, nextPagePath } from './invitation-service.js';
+import { APP_API, InvitationService, nextPagePath } from './invitation-service.js';
 
 /** A bot's own token, which is the only one that can accept its invitation. */
 const actors = {
@@ -335,5 +335,33 @@ describe('the next page of a list GitHub pages by cursor', () => {
     expect(nextPagePath(null)).toBeNull();
     // Only GitHub's own API: the token is never sent anywhere a header names.
     expect(nextPagePath('<https://elsewhere.example/app/hook/deliveries>; rel="next"')).toBeNull();
+  });
+});
+
+/**
+ * GitHub's webhook delivery ids are past 2^53. The app's client read them with
+ * JSON.parse, which rounded them, and every redelivery asked for one that did
+ * not exist (#447). The response text is what is stubbed, so the parse is the
+ * one under test.
+ */
+describe('what GitHub answers the app, read with its large ids exact', () => {
+  const TEXT = '[{"id":3860046735346761733,"guid":"g","event":"push","status_code":502,"delivered_at":"2026-12-17T10:00:00Z","redelivery":false}]';
+
+  beforeEach(() => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(TEXT, { status: 200, headers: { link: '<https://api.github.com/app/hook/deliveries?per_page=100&cursor=v1_2>; rel="next"' } })),
+    );
+    return () => vi.unstubAllGlobals();
+  });
+
+  it('keeps a delivery id past 2^53 as its digits in a page and a request', async () => {
+    const paged = await APP_API.page!<{ id: unknown; status_code: unknown }[]>('/app/hook/deliveries?per_page=100', 'jwt');
+    expect(paged.items[0]?.id).toBe('3860046735346761733');
+    expect(paged.items[0]?.status_code).toBe(502);
+    expect(paged.next).toBe('/app/hook/deliveries?per_page=100&cursor=v1_2');
+
+    const requested = await APP_API.request<{ id: unknown }[]>('GET', '/app/hook/deliveries?per_page=1', 'jwt');
+    expect(requested[0]?.id).toBe('3860046735346761733');
   });
 });

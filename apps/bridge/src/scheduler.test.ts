@@ -1558,8 +1558,8 @@ describe('reconciling', () => {
   describe('and redelivering what GitHub could not deliver', () => {
     const reconciling = () => new Scheduler({} as never, {} as never, {} as never, { run: async () => [] } as never, {} as never, {} as never, {} as never, null);
 
-    const passOf = (asked: number[], refused: RefusedRedelivery[] = []): RedeliveryPass => ({ asked, refused });
-    const refusal = (id: number, deliveredAt: string, status = 422): RefusedRedelivery => ({
+    const passOf = (asked: string[], refused: RefusedRedelivery[] = []): RedeliveryPass => ({ asked, refused });
+    const refusal = (id: string, deliveredAt: string, status = 422): RefusedRedelivery => ({
       id,
       guid: `guid-${id}`,
       event: 'issue_comment',
@@ -1577,7 +1577,7 @@ describe('reconciling', () => {
       const asked: number[] = [];
       scheduler.useRedelivery(async (since) => {
         asked.push(since);
-        return passOf([11, 12]);
+        return passOf(['11', '12']);
       });
 
       const first = await scheduler.run('reconcile');
@@ -1596,7 +1596,7 @@ describe('reconciling', () => {
       const scheduler = reconciling();
       const asked: number[] = [];
       const refusedAt = new Date(Date.now() - 30 * 60_000).toISOString();
-      const answers = [passOf([7], [refusal(3, refusedAt)]), passOf([3]), passOf([])];
+      const answers = [passOf(['7'], [refusal('3', refusedAt)]), passOf(['3']), passOf([])];
       scheduler.useRedelivery(async (since) => {
         asked.push(since);
         return answers.shift() ?? passOf([]);
@@ -1618,10 +1618,18 @@ describe('reconciling', () => {
 
     it('says a refusal that got no answer as such', async () => {
       const scheduler = reconciling();
-      scheduler.useRedelivery(async () => passOf([], [{ ...refusal(9, '2026-12-16T10:05:00.000Z', 0), event: 'push', action: null, message: 'fetch failed' }]));
+      scheduler.useRedelivery(async () => passOf([], [{ ...refusal('9', '2026-12-16T10:05:00.000Z', 0), event: 'push', action: null, message: 'fetch failed' }]));
       expect(await scheduler.redeliverFailed()).toBe(
         'GitHub refused to redeliver push delivery 9 from 2026-12-16 10:05 UTC: no answer fetch failed; asked again at the next pass',
       );
+    });
+
+    it('names a refused delivery whose id is past 2^53 by its exact digits', async () => {
+      // GitHub's delivery ids are about 3.86e18; held as numbers they were
+      // logged, and asked for, rounded to end in "00" (#447).
+      const scheduler = reconciling();
+      scheduler.useRedelivery(async () => passOf([], [refusal('3860046735346761733', '2026-12-16T10:05:00.000Z', 404)]));
+      expect(await scheduler.redeliverFailed()).toContain('issue_comment.created delivery 3860046735346761733 from 2026-12-16 10:05 UTC: 404');
     });
 
     it('after a repoint, asks for every newest delivery that got a 502, and asks again for one GitHub refused at the next pass', async () => {
@@ -1713,7 +1721,7 @@ describe('reconciling', () => {
       scheduler.useRedelivery(async (since) => {
         passes.push(since);
         if (passes.length === 1) await new Promise<void>((resolve) => (release = resolve));
-        return passOf([passes.length]);
+        return passOf([String(passes.length)]);
       });
 
       const going = scheduler.redeliverFailed();

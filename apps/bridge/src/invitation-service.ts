@@ -11,6 +11,7 @@ import {
   getSecretStore,
   installationTokenFor,
   inviteCollaborator,
+  parseGitHubJson,
   pendingInvitationsFrom,
   repositoryAccess,
   type AppApi,
@@ -42,7 +43,9 @@ async function asApp(method: string, path: string, token: string, body?: unknown
   // The same error the users' client throws, so a 403 keeps the permission
   // GitHub named in its header, and the card can say which one to add.
   if (!response.ok) throw new GitHubApiError(response.status, path, text.slice(0, 200), acceptedPermissionsOf(response));
-  return { data: text ? JSON.parse(text) : {}, link: response.headers.get('link') };
+  // Parsed so an integer past 2^53 keeps its digits: GitHub's webhook delivery
+  // ids are, and JSON.parse rounded them into ids of nothing (#447).
+  return { data: text ? parseGitHubJson(text) : {}, link: response.headers.get('link') };
 }
 
 /** The path of the `rel="next"` page in a `Link` header, or null on the last page. */
