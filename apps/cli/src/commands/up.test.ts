@@ -796,6 +796,16 @@ describe('what up prints about the console', () => {
     expect(lines[0]).toBe('console   http://127.0.0.1:47300 (openadlc console-link signs a browser in)');
     expect(lines.join('\n')).not.toContain('token=');
   });
+
+  it('names the address the install was given, and leaves the bridge and hostd on loopback', () => {
+    const lines = consoleLines('s3cret', ports, { OPENADLC_CONSOLE_URL: 'http://mybox.lan:47300' });
+    expect(lines[0]).toMatch(/^console {3}http:\/\/mybox\.lan:47300\/signin\?token=\d+\.[0-9a-f]{64}$/);
+    expect(lines[1]).toBe('bridge    http://127.0.0.1:47311');
+    expect(lines[2]).toBe('hostd     http://127.0.0.1:47312');
+    expect(consoleLines('s3cret', ports, { OPENADLC_CONSOLE_URL: 'http://mybox.lan:47300/', OPENADLC_NO_SIGN_IN_LINK: '1' })[0]).toBe(
+      'console   http://mybox.lan:47300 (openadlc console-link signs a browser in)',
+    );
+  });
 });
 
 describe('up after a restart onto a release stopped partway', () => {

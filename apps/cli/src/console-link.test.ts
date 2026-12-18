@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { SecretStore } from '@openadlc/github';
 import { bridgeHeaders, consoleLink, consoleUrlOf, signInLink } from './console-link.js';
+import { defaultConfig, serviceEnv } from './install.js';
 
 const SECRET = '0123456789abcdef'.repeat(4);
 
@@ -44,6 +45,16 @@ describe('openadlc console-link', () => {
     expect(consoleUrlOf(57300, { OPENADLC_CONSOLE_URL: 'http://mybox.lan:47300' })).toBe('http://mybox.lan:47300');
     expect(consoleUrlOf(57300, {})).toBe('http://127.0.0.1:57300');
     expect(consoleUrlOf(undefined, {})).toBe('http://127.0.0.1:47300');
+  });
+
+  it('takes the address from consoleUrl in install.json with nothing exported, as main fills the environment', () => {
+    // `main` (and so `self-update apply`) lays serviceEnv over what the shell
+    // has not exported, so this is what console-link reads in a fresh shell.
+    const fresh = defaultConfig('/repo');
+    expect(consoleUrlOf(fresh.ports.console, serviceEnv({ ...fresh, consoleUrl: 'http://mybox.lan:47300/' }))).toBe('http://mybox.lan:47300');
+    expect(consoleUrlOf(fresh.ports.console, serviceEnv(fresh))).toBe('http://127.0.0.1:47300');
+    const moved = { ...fresh, ports: { ...fresh.ports, console: 57300 } };
+    expect(consoleUrlOf(moved.ports.console, serviceEnv(moved))).toBe('http://127.0.0.1:57300');
   });
 });
 

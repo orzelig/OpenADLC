@@ -130,6 +130,14 @@ describe('what the login item never carries', () => {
       for (const word of ['DATABASE_URL', 'secret', 'ANTHROPIC_API_KEY', 'sk-ant-x', 'OPENAI_API_KEY']) expect(accountContents).not.toContain(word);
     }
   });
+
+  it('leaves out the console address: the up it runs reads consoleUrl from install.json', () => {
+    for (const platform of ['darwin', 'linux'] as const) {
+      const item = spec(platform, { ...SECOND, OPENADLC_CONSOLE_URL: 'http://mybox.lan:47300' });
+      expect(item.environment).not.toHaveProperty('OPENADLC_CONSOLE_URL');
+      expect(loginItemContents(item)).not.toContain('mybox.lan');
+    }
+  });
 });
 
 describe('the accounts hostd runs builds and checks as', () => {

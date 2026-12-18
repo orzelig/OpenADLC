@@ -28,7 +28,10 @@ export function signInLink(secret: string, consoleUrl: string, now = Date.now())
 /**
  * Where this install's console is: `OPENADLC_CONSOLE_URL` when it is set, as
  * when the console is opened under another name, else the port in
- * install.json, else the default.
+ * install.json, else the default. The durable source of that variable is
+ * `consoleUrl` in install.json, which `main` fills it from when this shell
+ * has not exported it (`serviceEnv`); an exported value wins, for a one-off
+ * link to another address.
  */
 export function consoleUrlOf(port: number | undefined, env: NodeJS.ProcessEnv = process.env): string {
   const configured = env.OPENADLC_CONSOLE_URL?.trim();
