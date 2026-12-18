@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { SESSION_COOKIE, signInToken, validSession } from '@/lib/sign-in';
+import { sessionCookieName, signInToken, validSession } from '@/lib/sign-in';
 import { GET } from './route';
 
 const SECRET = 'e'.repeat(64);
@@ -20,9 +20,14 @@ describe('the sign-in link', () => {
     expect(response.headers.get('location')).toBe('/');
 
     const cookie = response.headers.get('set-cookie') ?? '';
-    const value = /^openadlc_session=([^;]+)/.exec(cookie)?.[1] ?? '';
+    const name = await sessionCookieName(SECRET);
+    expect(cookie.startsWith(`${name}=`)).toBe(true);
+    const value = /^[^=]+=([^;]+)/.exec(cookie)?.[1] ?? '';
     expect(await validSession(SECRET, value)).toBe(true);
     expect(cookie).toContain('HttpOnly');
+    expect(cookie).toContain('Max-Age=2592000');
+    // Host-only: no Domain, so it goes back only to the host it was set on.
+    expect(cookie).not.toContain('Domain=');
     // Lax, so GitHub's return from creating the app still carries it.
     expect(cookie).toContain('SameSite=Lax');
     expect(cookie).toContain('Path=/');
@@ -55,7 +60,10 @@ describe('the sign-in link', () => {
     expect(response.headers.get('set-cookie')).toBeNull();
   });
 
-  it('is the cookie the middleware reads', () => {
-    expect(SESSION_COOKIE).toBe('openadlc_session');
+  it('is named for this install, not openadlc_session', async () => {
+    vi.stubEnv('OPENADLC_CONSOLE_SECRET', SECRET);
+    const cookie = (await signIn(`?token=${await signInToken(SECRET)}`)).headers.get('set-cookie') ?? '';
+    expect(cookie).toMatch(/^openadlc_session_[0-9a-f]{8}=/);
+    expect(cookie.startsWith('openadlc_session=')).toBe(false);
   });
 });

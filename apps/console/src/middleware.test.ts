@@ -2,7 +2,8 @@ import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { sessionValue, signInToken } from './lib/sign-in';
+import { GET as signInGET } from './app/signin/route';
+import { sessionCookieName, sessionValue, signInToken } from './lib/sign-in';
 import { middleware, middlewareCovers, PUBLIC_ASSETS } from './middleware';
 
 /**
@@ -53,9 +54,22 @@ describe('a browser that has not signed in', () => {
   });
 
   it('is refused with a sign-in link in place of a session, or a session from another install', async () => {
-    expect((await at('/', { cookie: `openadlc_session=${await signInToken(SECRET)}` }))?.status).toBe(401);
-    expect((await at('/', { cookie: `openadlc_session=${await sessionValue('f'.repeat(64))}` }))?.status).toBe(401);
-    expect((await at('/', { cookie: 'openadlc_session=' }))?.status).toBe(401);
+    const name = await sessionCookieName(SECRET);
+    expect((await at('/', { cookie: `${name}=${await signInToken(SECRET)}` }))?.status).toBe(401);
+    expect((await at('/', { cookie: `${name}=${await sessionValue('f'.repeat(64))}` }))?.status).toBe(401);
+    expect((await at('/', { cookie: `${name}=` }))?.status).toBe(401);
+  });
+
+  it('is refused holding only the old openadlc_session cookie, even one this install signed', async () => {
+    const cookie = `openadlc_session=${await sessionValue(SECRET)}`;
+    for (const [method, path] of [['GET', '/'], ['POST', '/api/backup']] as const) {
+      const refused = await at(path, { method, cookie });
+      expect(refused?.status, path).toBe(401);
+      const said = path.startsWith('/api/') ? ((await refused?.json()) as { error: string }).error : await refused?.text();
+      expect(said).toContain('openadlc console-link');
+    }
+    expect(await at('/signin', { cookie })).toBeUndefined();
+    expect((await signInGET(new Request('http://127.0.0.1:47300/signin', { headers: { cookie } }))).status).toBe(200);
   });
 
   it('can still reach /signin', async () => {
@@ -123,9 +137,37 @@ describe('what installs the console as an app', () => {
 
 describe('a browser that has signed in', () => {
   it('is served every page and /api route', async () => {
-    const cookie = `theme=dark; openadlc_session=${await sessionValue(SECRET)}`;
+    const cookie = `theme=dark; ${await sessionCookieName(SECRET)}=${await sessionValue(SECRET)}`;
     expect(await at('/', { cookie })).toBeUndefined();
     expect(await at('/api/backup', { method: 'POST', cookie })).toBeUndefined();
+  });
+});
+
+describe('two installs on one host', () => {
+  /**
+   * Browsers keep cookies by host name and ignore the port. Both consoles
+   * once set `openadlc_session`, so signing in to the second replaced the
+   * first's cookie with one the first refused.
+   */
+  it('keep separate sessions in one cookie jar for 127.0.0.1', async () => {
+    const consoles = [
+      { secret: 'a'.repeat(64), host: '127.0.0.1:47300' },
+      { secret: 'b'.repeat(64), host: '127.0.0.1:48300' },
+    ];
+    const jar = new Map<string, string>();
+    for (const { secret, host } of consoles) {
+      vi.stubEnv('OPENADLC_CONSOLE_SECRET', secret);
+      const response = await signInGET(new Request(`http://${host}/signin?token=${await signInToken(secret)}`, { headers: { host } }));
+      expect(response.status, host).toBe(303);
+      const [pair = ''] = (response.headers.get('set-cookie') ?? '').split(';');
+      const split = pair.indexOf('=');
+      jar.set(pair.slice(0, split), pair.slice(split + 1));
+    }
+    const cookie = [...jar].map(([name, value]) => `${name}=${value}`).join('; ');
+    for (const { secret, host } of consoles) {
+      vi.stubEnv('OPENADLC_CONSOLE_SECRET', secret);
+      expect(await at('/', { host, cookie }), host).toBeUndefined();
+    }
   });
 });
 

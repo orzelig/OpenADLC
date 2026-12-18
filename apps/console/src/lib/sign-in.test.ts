@@ -1,9 +1,13 @@
+import { createHash, createHmac } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import {
+  COOKIE_NAME_LABEL,
+  SESSION_COOKIE_PREFIX,
   SESSION_LABEL,
   SIGN_IN_LABEL,
   cookieFrom,
   mint,
+  sessionCookieName,
   sessionValue,
   signInToken,
   validSession,
@@ -58,10 +62,37 @@ describe('a session', () => {
   });
 });
 
+/** HMAC-SHA256(SECRET, COOKIE_NAME_LABEL), cut to 8 hex: the install's own cookie name. */
+const NAME_VECTOR = 'openadlc_session_8133f00b';
+
+describe('the session cookie name', () => {
+  it('matches a fixed vector, and node:crypto computes the same', async () => {
+    expect(await sessionCookieName(SECRET)).toBe(NAME_VECTOR);
+    expect(NAME_VECTOR).toMatch(/^openadlc_session_[0-9a-f]{8}$/);
+    expect(NAME_VECTOR.startsWith(SESSION_COOKIE_PREFIX)).toBe(true);
+    const viaNode = createHmac('sha256', SECRET).update(COOKIE_NAME_LABEL).digest('hex').slice(0, 8);
+    expect(await sessionCookieName(SECRET)).toBe(`${SESSION_COOKIE_PREFIX}${viaNode}`);
+  });
+
+  it('differs per install', async () => {
+    expect(await sessionCookieName('f'.repeat(64))).not.toBe(await sessionCookieName(SECRET));
+  });
+
+  it('is an HMAC under its own label, not a bare hash of the secret', async () => {
+    const bare = createHash('sha256').update(SECRET).digest('hex').slice(0, 8);
+    expect(await sessionCookieName(SECRET)).not.toBe(`${SESSION_COOKIE_PREFIX}${bare}`);
+    expect(new Set([COOKIE_NAME_LABEL, SIGN_IN_LABEL, SESSION_LABEL]).size).toBe(3);
+  });
+});
+
 describe('the cookie header', () => {
   it('gives the one cookie asked for', () => {
-    expect(cookieFrom('theme=dark; openadlc_session=1.ab; other=x', 'openadlc_session')).toBe('1.ab');
-    expect(cookieFrom('not_openadlc_session=1.ab', 'openadlc_session')).toBe('');
-    expect(cookieFrom(null, 'openadlc_session')).toBe('');
+    expect(cookieFrom(`theme=dark; ${NAME_VECTOR}=1.ab; other=x`, NAME_VECTOR)).toBe('1.ab');
+    expect(cookieFrom(`not_${NAME_VECTOR}=1.ab`, NAME_VECTOR)).toBe('');
+    expect(cookieFrom(null, NAME_VECTOR)).toBe('');
+  });
+
+  it('does not read the old openadlc_session cookie for the install name', () => {
+    expect(cookieFrom('openadlc_session=1.ab', NAME_VECTOR)).toBe('');
   });
 });
