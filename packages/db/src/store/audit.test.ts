@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 vi.mock('../client.js', () => ({ query: vi.fn() }));
 
 import { query } from '../client.js';
-import { hasEventOfType, lastAuditHaving, lastEventAt, listEventsOfTypeWith, pruneGithubDeliveries } from './audit.js';
+import { hasEventOfType, lastAuditHaving, lastEventAt, listEventsOfTypeWith, newestGithubDeliveryAbout, pruneGithubDeliveries } from './audit.js';
 
 beforeEach(() => {
   vi.mocked(query).mockReset();
@@ -111,5 +111,35 @@ describe('who last saved one setting', () => {
     vi.mocked(query).mockResolvedValueOnce([]);
 
     await expect(lastAuditHaving('repo.settings', 'shop', 'release')).resolves.toBeNull();
+  });
+});
+
+describe('the newest delivery the bridge recorded about one issue or pull request', () => {
+  it('matches by repository id and number, inside the window, without the delivery being judged', async () => {
+    const since = new Date('2026-12-16T09:50:00.000Z');
+    vi.mocked(query).mockResolvedValueOnce([]);
+
+    await expect(newestGithubDeliveryAbout({ repositoryId: 1234, kind: 'pull_request', number: 446, since, except: '91' })).resolves.toBeNull();
+
+    const [sql, params] = vi.mocked(query).mock.calls[0] ?? [];
+    expect(String(sql)).toContain("source = 'github'");
+    expect(String(sql)).toContain('at >= $1');
+    expect(String(sql)).toContain('id <> $2');
+    expect(String(sql)).toContain('payload @> $3::jsonb');
+    expect(params).toEqual([since, '91', JSON.stringify({ repository: { id: 1234 }, pull_request: { number: 446 } })]);
+  });
+
+  it('answers with the newest parsable updated_at, skipping one that cannot be read', async () => {
+    vi.mocked(query).mockResolvedValueOnce([
+      { delivery_id: 'd-1', payload: { issue: { number: 438, state: 'open', updated_at: '2026-12-16T10:02:11Z' } } },
+      { delivery_id: 'd-bad', payload: { issue: { number: 438, state: 'open', updated_at: 'not a time' } } },
+      { delivery_id: 'd-2', payload: { issue: { number: 438, state: 'closed', updated_at: '2026-12-17T08:40:03Z' } } },
+      { delivery_id: 'd-none', payload: { issue: { number: 438, state: 'open' } } },
+      { delivery_id: 'd-3', payload: { issue: { number: 438, state: 'open', updated_at: '2026-12-16T12:00:00Z' } } },
+    ]);
+
+    await expect(
+      newestGithubDeliveryAbout({ repositoryId: '1234', kind: 'issue', number: 438, since: new Date('2026-12-16T00:00:00Z'), except: '92' }),
+    ).resolves.toEqual({ updatedAt: '2026-12-17T08:40:03Z', state: 'closed', deliveryId: 'd-2' });
   });
 });
