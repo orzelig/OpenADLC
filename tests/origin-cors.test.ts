@@ -28,7 +28,7 @@ import {
   middleware as consoleMiddleware,
   rejectsBrowser as consoleRejectsBrowser,
 } from '../apps/console/src/middleware.ts';
-import { SESSION_COOKIE, sessionValue } from '../apps/console/src/lib/sign-in.ts';
+import { sessionCookieName, sessionValue } from '../apps/console/src/lib/sign-in.ts';
 
 // The gateway writes an audit row once a socket is up. Nothing here has a database.
 vi.mock('@openadlc/db', () => ({
@@ -180,7 +180,7 @@ const CONSOLE_SECRET = 'e'.repeat(64);
 async function signedIn(): Promise<string> {
   vi.stubEnv('OPENADLC_CONSOLE_SECRET', CONSOLE_SECRET);
   vi.stubEnv('OPENADLC_IDENTITY_MODE_EXPECTED', '');
-  return `${SESSION_COOKIE}=${await sessionValue(CONSOLE_SECRET)}`;
+  return `${await sessionCookieName(CONSOLE_SECRET)}=${await sessionValue(CONSOLE_SECRET)}`;
 }
 
 describe('another origin cannot post through the console', () => {

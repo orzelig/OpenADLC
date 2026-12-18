@@ -5,21 +5,22 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
  * and Next accepts it with no Origin. It must not call the bridge with the
  * console secret unless the session cookie checks.
  */
-const session = vi.hoisted(() => ({ value: undefined as string | undefined }));
+const session = vi.hoisted(() => ({ name: '', value: undefined as string | undefined }));
 
 vi.mock('next/headers', () => ({
-  headers: async () => new Headers(session.value ? { cookie: `openadlc_session=${session.value}` } : {}),
+  headers: async () => new Headers(session.value ? { cookie: `${session.name}=${session.value}` } : {}),
   cookies: async () => ({
-    get: (name: string) => (name === 'openadlc_session' && session.value ? { name, value: session.value } : undefined),
+    get: (name: string) => (name === session.name && session.value ? { name, value: session.value } : undefined),
   }),
 }));
 
 import { identityHeaders, requireLocalSession } from './identity';
-import { sessionValue } from './sign-in';
+import { sessionCookieName, sessionValue } from './sign-in';
 
 const SECRET = 'e'.repeat(64);
 
 afterEach(() => {
+  session.name = '';
   session.value = undefined;
   vi.unstubAllEnvs();
 });
@@ -35,9 +36,19 @@ describe('a server action with no session', () => {
   it('attaches the secret once the session cookie checks', async () => {
     vi.stubEnv('OPENADLC_IDENTITY_MODE_EXPECTED', '');
     vi.stubEnv('OPENADLC_CONSOLE_SECRET', SECRET);
+    session.name = await sessionCookieName(SECRET);
     session.value = await sessionValue(SECRET);
     const sent = await identityHeaders();
     expect(sent['x-openadlc-console-secret']).toBe(SECRET);
+  });
+
+  it('refuses a session held under the old openadlc_session name', async () => {
+    vi.stubEnv('OPENADLC_IDENTITY_MODE_EXPECTED', '');
+    vi.stubEnv('OPENADLC_CONSOLE_SECRET', SECRET);
+    session.name = 'openadlc_session';
+    session.value = await sessionValue(SECRET);
+    await expect(requireLocalSession()).rejects.toThrow(/console-link/);
+    await expect(identityHeaders()).rejects.toThrow(/console-link/);
   });
 
   it('leaves the check to IAP when that is how people sign in', async () => {
