@@ -51,6 +51,14 @@ export interface InstallConfig {
    */
   allowedHosts?: string[];
   /**
+   * Where people open this install's console, when it is not
+   * `http://127.0.0.1:<ports.console>`: a LAN name, a tunnel. Handed to every
+   * service and to the CLI as `OPENADLC_CONSOLE_URL`. Kept here, not in the
+   * login item, so a start at login and a self-update keep it: both run an
+   * `up` that reads this file, and an exported value was lost on either.
+   */
+  consoleUrl?: string;
+  /**
    * Whether `openadlc up` registers the login item that brings this install
    * back after the computer restarts. Unset or true is on; false is a person's
    * `openadlc up --no-login-item`, kept so a later plain `up` does not
@@ -73,6 +81,30 @@ export function allowedHostsOf(config: Pick<InstallConfig, 'allowedHosts'>): str
   throw new Error(
     `"allowedHosts" in ${configPath()} must be a list of names, e.g. "allowedHosts": ["mybox.lan"]`,
   );
+}
+
+/**
+ * `consoleUrl` as the services read it: `''` when unset or blank, else an
+ * http or https URL without its trailing `/`, since the links are built by
+ * appending a path. Anything else is refused with what to write, so a typo
+ * stops the command rather than putting a broken address in every link.
+ * (`consoleUrlOf` in console-link.ts is where the CLI reads the result.)
+ */
+export function consoleUrlFrom(config: Pick<InstallConfig, 'consoleUrl'>): string {
+  const value: unknown = config.consoleUrl;
+  if (value === undefined || value === null) return '';
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return '';
+    let url: URL | null = null;
+    try {
+      url = new URL(trimmed);
+    } catch {
+      url = null;
+    }
+    if (url && (url.protocol === 'http:' || url.protocol === 'https:')) return trimmed.replace(/\/+$/, '');
+  }
+  throw badKey('consoleUrl', value, '"consoleUrl": "http://mybox.lan:47300"');
 }
 
 export function configPath(): string {
@@ -257,6 +289,8 @@ function storedConfig(stored: unknown, defaults: InstallConfig): InstallConfig {
     ports,
     humans,
   };
+  // Checked here, so a bad value stops every command, not only `up`.
+  consoleUrlFrom(config);
   return { ...config, driver: driverOf(config) };
 }
 
@@ -484,6 +518,9 @@ export function serviceEnv(config: InstallConfig): Record<string, string> {
     ...(config.humans.length > 0 ? { OPENADLC_HUMANS: config.humans.join(',') } : {}),
     // Only when set, so a value exported by hand is not overwritten with nothing.
     ...(allowedHostsOf(config) ? { OPENADLC_ALLOWED_HOSTS: allowedHostsOf(config) } : {}),
+    // Only when set, for the same reason. The links the bridge builds and
+    // `openadlc console-link` read it; unset, they name 127.0.0.1.
+    ...(consoleUrlFrom(config) ? { OPENADLC_CONSOLE_URL: consoleUrlFrom(config) } : {}),
     // What the bridge's login-item check goes by: it reads no install.json.
     // Only `openadlc up` starts a service with this, so under the compose
     // stack and the cloud it is unset and the check says nothing.

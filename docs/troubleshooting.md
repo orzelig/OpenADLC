@@ -1512,8 +1512,11 @@ export NEXT_PUBLIC_OPENADLC_TERMINAL_URL=ws://127.0.0.1:<hostd port>
 openadlc down && openadlc up
 ```
 
-It is not kept in `install.json`, and neither is `OPENADLC_CONSOLE_URL`:
-export them in every shell that runs `openadlc up`.
+It is not kept in `install.json`: export it in every shell that runs
+`openadlc up`. The console's own address is: when people open it under
+another name, set `"consoleUrl": "http://<name>:<port>"` in `install.json`
+and run `openadlc down && openadlc up`. The services, a start at login, a
+self-update and `openadlc console-link` all take it from there.
 
 When take-over cannot connect, the Computer tab names the address it tried.
 
@@ -1541,7 +1544,7 @@ the one it read first, and `openadlc up` and `openadlc down` say `state under <p
   database, the ports and URLs, the driver and the like), so an exported
   `OPENADLC_HOSTD_DRIVER`, `DATABASE_URL` or port never reaches a service.
   Change the file, or run `openadlc init --driver docker`. Any other
-  `OPENADLC_*` you export — `OPENADLC_CONSOLE_URL`, `OPENADLC_BOT_PREFIX`,
+  `OPENADLC_*` you export — `OPENADLC_BOT_PREFIX`,
   `OPENADLC_BOT_IMAGE`, `OPENADLC_JOB_<NAME>_MINUTES` — still reaches them, so
   check `env | grep -E '^(OPENADLC_|DATABASE_URL)'` first and unset what
   belongs to another install.

@@ -7,7 +7,7 @@ import { describeDatabase } from '@openadlc/db';
 import { ensureConsoleSecret, ensureInternalSecret, openadlcHome } from '@openadlc/github';
 import { LOGIN_ITEMS_SETTING, applyingRefusal, lingerNote, recordCheckoutInstall, stepNamed } from '@openadlc/shared';
 import { githubClientId } from '../client-id.js';
-import { bridgeHeaders, signInLink } from '../console-link.js';
+import { bridgeHeaders, consoleUrlOf, signInLink } from '../console-link.js';
 import {
   DOCKER_DID_NOT_ANSWER,
   openDockerApp,
@@ -1363,7 +1363,9 @@ export function consoleLines(
   ports: { console: number; bridge: number; hostd: number },
   env: NodeJS.ProcessEnv = process.env,
 ): string[] {
-  const address = `http://127.0.0.1:${ports.console}`;
+  // The address the install was given (`consoleUrl`, through `serviceEnv`),
+  // else loopback: a link to 127.0.0.1 is no use to someone on another machine.
+  const address = consoleUrlOf(ports.console, env).replace(/\/+$/, '');
   return [
     env.OPENADLC_NO_SIGN_IN_LINK ? `console   ${address} (openadlc console-link signs a browser in)` : `console   ${signInLink(consoleSecret, address)}`,
     `bridge    http://127.0.0.1:${ports.bridge}`,

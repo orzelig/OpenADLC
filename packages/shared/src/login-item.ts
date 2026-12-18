@@ -32,6 +32,11 @@ export type LoginItemPlatform = 'darwin' | 'linux';
  * why they may be here. Never a credential or `DATABASE_URL`: the file sits in
  * `~/Library/LaunchAgents` or `~/.config`, where a copy of the whole shell
  * would leave an exported model key.
+ *
+ * The console address (`OPENADLC_CONSOLE_URL`) is left out on purpose: it is
+ * `consoleUrl` in install.json, which the `up` this item runs reads, so the
+ * item and the file cannot disagree
+ * (docs/adr/0114-an-installs-console-address-is-kept-in-install-json.md).
  */
 export const LOGIN_ITEM_VARIABLES = [
   'OPENADLC_HOME',

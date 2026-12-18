@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest';
 import {
   allowedHostsOf,
   chooseDriver,
+  consoleUrlFrom,
   databaseConflictMessage,
   databaseCredentials,
   databaseUrlConflict,
@@ -186,6 +187,27 @@ describe('the names an install is opened under', () => {
   });
 });
 
+describe('the address an install’s console is opened at', () => {
+  it('is handed to every service without its trailing slash, so a start at login and a self-update keep it', () => {
+    const fresh = defaultConfig('/repo');
+    expect(serviceEnv({ ...fresh, consoleUrl: 'http://mybox.lan:47300/' }).OPENADLC_CONSOLE_URL).toBe('http://mybox.lan:47300');
+    expect(serviceEnv({ ...fresh, consoleUrl: ' https://openadlc.tailnet.ts.net ' }).OPENADLC_CONSOLE_URL).toBe('https://openadlc.tailnet.ts.net');
+  });
+
+  it('is left unset when the install names none, so the links name 127.0.0.1 and an exported one is not overwritten', () => {
+    const fresh = defaultConfig('/repo');
+    for (const consoleUrl of [undefined, '', '  ', null as never]) {
+      expect(serviceEnv({ ...fresh, consoleUrl })).not.toHaveProperty('OPENADLC_CONSOLE_URL');
+    }
+  });
+
+  it('refuses what is not an http or https address, with what to write', () => {
+    for (const bad of [5, 'ftp://x', 'not a url', ['http://a']]) {
+      expect(() => consoleUrlFrom({ consoleUrl: bad as never })).toThrow(/"consoleUrl" in .*install\.json is .*; write "consoleUrl": "http:\/\/mybox\.lan:47300"/);
+    }
+  });
+});
+
 describe('the driver an install names', () => {
   it('is docker or local, whatever the case and spacing of a hand-edited file', () => {
     expect(driverOf({ driver: 'docker' })).toBe('docker');
@@ -322,6 +344,14 @@ describe('a hand-edited install.json', () => {
   it('refuses a task database port it cannot use, as it does the others', () => {
     expect(() => load({ ports: { taskdb: 70000 } })).toThrow(/"ports\.taskdb" in .*install\.json is 70000; write a port from 1 to 65535, e\.g\. "ports": \{"taskdb": 47433\}/);
     expect(() => load({ ports: { taskdb: 'x' } })).toThrow(/"ports\.taskdb" in .*install\.json is "x"/);
+  });
+
+  it('hands the console address it names to every service, and refuses one it cannot use with what to write', () => {
+    expect(serviceEnv(load({ consoleUrl: 'http://mybox.lan:47300/' })).OPENADLC_CONSOLE_URL).toBe('http://mybox.lan:47300');
+    expect(serviceEnv(load({})).OPENADLC_CONSOLE_URL).toBeUndefined();
+    for (const bad of [5, 'ftp://x', 'not a url']) {
+      expect(() => load({ consoleUrl: bad })).toThrow(/"consoleUrl" in .*install\.json is .*; write "consoleUrl": "http:\/\/mybox\.lan:47300"/);
+    }
   });
 
   it('points the default database at the postgres port it names, and keeps a url it writes', () => {
