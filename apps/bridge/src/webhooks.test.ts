@@ -13586,7 +13586,7 @@ describe('a late delivery', () => {
   describe('a stage label on an issue the board has in Done', () => {
     const OLD = '2026-12-16T10:02:11Z';
 
-    function deliver(action: 'labeled' | 'unlabeled', options: { updatedAt?: string | undefined; label: string; labels: string[] }) {
+    function deliver(action: 'labeled' | 'unlabeled', options: { updatedAt?: string | undefined; label: string; labels: readonly string[] }) {
       const moveStage = vi.fn(async () => ({ moved: true }));
       const sendBack = { fromPerson: vi.fn(async () => undefined), reviewRound: vi.fn(async () => undefined) };
       const webhooks = new Webhooks(
@@ -13655,7 +13655,8 @@ describe('a late delivery', () => {
       ]);
     });
 
-    it.each([
+    type Newest = Awaited<ReturnType<typeof newestGithubDeliveryAbout>>;
+    const cases: [string, string | undefined, () => Promise<Newest>][] = [
       ['its updated_at equals the newest recorded', OLD, async () => ({ updatedAt: OLD, state: 'open', deliveryId: 'delivery-first' })],
       ['its updated_at is newer than everything recorded', '2026-12-18T01:00:00Z', async () => ({ updatedAt: OLD, state: 'open', deliveryId: 'delivery-first' })],
       ['it carries no updated_at', undefined, async () => ({ updatedAt: '2026-12-17T08:40:03Z', state: 'closed', deliveryId: 'delivery-closed-438' })],
@@ -13667,7 +13668,8 @@ describe('a late delivery', () => {
           throw new Error('connection terminated');
         },
       ],
-    ] as const)('is handled as before when %s', async (_case, updatedAt, newest) => {
+    ];
+    it.each(cases)('is handled as before when %s', async (_case, updatedAt, newest) => {
       vi.mocked(newestGithubDeliveryAbout).mockImplementation(newest as never);
       const { received, sendBack } = deliver('labeled', { updatedAt, label: 'adlc:review', labels: ['adlc:review'] });
       await received;
