@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GitHubApiError, type PullCommit } from '@openadlc/github';
 import { DEFAULT_DELIVERY_RULES, MERGE_IS_SHIPPING, isForwardMove, renderGateComment, type StageKey } from '@openadlc/shared';
-import { audit, deployRuns, hasEventOfType, ignoredIssues, issues, lastEventAt, leases, listEventsOfType, mergeLines, recordEvent, repos, spendingLimits, tasks, withAdvisoryLock } from '@openadlc/db';
+import { audit, deployRuns, hasEventOfType, ignoredIssues, issues, lastEventAt, leases, newestGithubDeliveryAbout, listEventsOfType, mergeLines, recordEvent, repos, spendingLimits, tasks, withAdvisoryLock } from '@openadlc/db';
 import { Automation, mergeDecision, type MergeFacts } from './automation.js';
 import { attentionItems } from './attention.js';
 import { recordDesignMemory } from './design-memory.js';
@@ -39,6 +39,7 @@ import {
   Webhooks,
 } from './webhooks.js';
 import { REVIEW_FIRST_ROUND_FINISHED } from './reconciler.js';
+import { SendBack } from './send-back.js';
 
 /**
  * The store is a fake so an issue delivery can be watched arriving, and a
@@ -185,6 +186,8 @@ vi.mock('@openadlc/db', () => ({
     store.events.filter((event) => event.type === type).map((event, index) => ({ id: index, at: new Date().toISOString(), payload: event.payload })),
   ),
   lastEventAt: vi.fn(async () => null),
+  // Nothing recorded about any issue or pull request: no delivery is late unless a test says so.
+  newestGithubDeliveryAbout: vi.fn(async () => null),
   listEventsOfTypeWith: vi.fn(async (type: string, fields: Record<string, string>) =>
     store.events
       .filter((event) => event.type === type && Object.entries(fields).every(([key, value]) => (event.payload as Record<string, unknown> | null)?.[key] === value))
@@ -13412,5 +13415,320 @@ describe('a push no synchronize was delivered for, taken up by the gate sweep (#
     ];
     expect(await webhooks.pushUnheard(REPO, PULL)).toBe('none');
     expect(github.listBranchPushes).not.toHaveBeenCalled();
+  });
+});
+
+/**
+ * A delivery GitHub sends again, hours or days after it first made it, carries
+ * the payload as it was then (#449). On v0.1.48 an old request for changes on
+ * merged #446 was commented on as a stall, and an old `adlc:review` label
+ * moved #438's card from Done back to Review. What the bridge recorded since
+ * is what says it is late.
+ */
+describe('a late delivery', () => {
+  const REPOSITORY = { id: 4242, name: 'openadlc', full_name: 'janedoe/openadlc' };
+  let logs: string[];
+  let quiet: { mockRestore(): void }[];
+  const skipped = () => logs.filter((line) => line.startsWith('[bridge] skipped delivery'));
+
+  beforeEach(() => {
+    vi.mocked(newestGithubDeliveryAbout).mockReset();
+    vi.mocked(newestGithubDeliveryAbout).mockResolvedValue(null);
+    vi.mocked(recordEvent).mockClear();
+    vi.mocked(issues.upsertIssue).mockClear();
+    vi.mocked(issues.setIssueLabels).mockClear();
+    upserts.length = 0;
+    logs = [];
+    quiet = [
+      vi.spyOn(console, 'log').mockImplementation((line: unknown) => void logs.push(String(line))),
+      vi.spyOn(console, 'warn').mockImplementation(() => undefined),
+    ];
+  });
+
+  afterEach(() => {
+    for (const spy of quiet) spy.mockRestore();
+    vi.mocked(newestGithubDeliveryAbout).mockResolvedValue(null);
+    store.issue = null;
+    store.lease = null;
+  });
+
+  describe('a request for changes on a pull request that has closed', () => {
+    const HEAD = 'feedfacefeedfacefeedfacefeedfacefeedface';
+    const config = {
+      automationBot: null,
+      humans: [],
+      review: {
+        lead: 'lead-reviewer',
+        second: 'second-reviewer',
+        security: { bot: 'security-reviewer', labels: [], paths: [], samplePercent: 0 },
+        workflows: { bot: 'sre', paths: [] },
+        maxRounds: 3,
+      },
+    };
+    const review = (pullState: string) => ({
+      action: 'submitted',
+      review: { author_association: 'COLLABORATOR', state: 'changes_requested', user: { login: 'openadlc-sydney-janedoe' }, submitted_at: '2026-12-16T10:00:00Z' },
+      pull_request: {
+        number: 446,
+        title: 'Take up a push no synchronize delivered',
+        user: { login: 'openadlc-atlas-janedoe' },
+        author_association: 'COLLABORATOR',
+        draft: false,
+        state: pullState,
+        updated_at: '2026-12-16T10:00:00Z',
+        head: { sha: HEAD, ref: 'agent/openadlc-atlas-janedoe/444-issue-444', repo: { full_name: 'janedoe/openadlc' } },
+        base: { ref: 'main' },
+        labels: [],
+        html_url: 'https://github.test/janedoe/openadlc/pull/446',
+      },
+      repository: REPOSITORY,
+    });
+
+    function bridge() {
+      const github = {
+        request: vi.fn(async () => ({ workflow_runs: [] })),
+        listPullCommits: vi.fn(async () => []),
+        setCommitStatus: vi.fn(async () => undefined),
+        listPullFiles: vi.fn(async () => ['apps/bridge/src/api.ts']),
+        listEveryPullFile: vi.fn(async () => ({ files: ['apps/bridge/src/api.ts'], complete: true, renamedFrom: [] })),
+        listPullFilesAsNamed: vi.fn(async () => ['apps/bridge/src/api.ts']),
+        listReviews: vi.fn(async () => [
+          { id: 7, user: 'openadlc-sydney-janedoe', state: 'CHANGES_REQUESTED', body: '', submittedAt: '2026-12-16T10:00:00Z', commitId: HEAD },
+        ]),
+        readFileAtRef: vi.fn(async () => '# Agent notes\n'),
+        requestReviewers: vi.fn(async () => undefined),
+        getPullRequest: vi.fn(async () => ({ labels: [] })),
+        addLabels: vi.fn(async () => undefined),
+        removeLabel: vi.fn(async () => undefined),
+        removeReviewRequest: vi.fn(async () => undefined),
+        diffFingerprint: vi.fn(async () => 'the same diff'),
+        comment: vi.fn(async () => ({ htmlUrl: 'https://github.test/c/2' })),
+        getIssue: vi.fn(async () => ({ number: 444, labels: ['adlc:done'], state: 'closed' })),
+        setLabels: vi.fn(async () => undefined),
+      };
+      const automation = new Automation(config as never, { asBot: vi.fn(async () => github) } as never);
+      const taskService = taskServiceOpening(vi.fn(async () => ({ taskId: 'task-patch', session: 'patch-1' })));
+      const mergeLine = { enter: vi.fn(async () => undefined), advance: vi.fn(async () => null), leave: vi.fn(async () => undefined) };
+      const webhooks = new Webhooks(config as never, automation, {} as never, taskService as never, {} as never, mergeLine as never);
+      return { webhooks, github };
+    }
+
+    let reviewRound: { mockRestore(): void; mock: { calls: unknown[][] } };
+
+    beforeEach(() => {
+      store.bots = [
+        { id: 'bot-builder', name: 'openadlc-atlas-janedoe', slot: 'builder', role: 'implement', githubLogin: 'openadlc-atlas-janedoe' },
+        { id: 'bot-lead', name: 'openadlc-sydney-janedoe', slot: 'lead-reviewer', role: 'review_lead', githubLogin: 'openadlc-sydney-janedoe' },
+        { id: 'bot-flow', name: 'janedoe-openadlc-flow', slot: 'automation', role: 'automation', githubLogin: 'janedoe-openadlc-flow' },
+      ];
+      // Merged: no builder holds the branch any longer.
+      store.lease = null;
+      store.botTasks = [];
+      reviewRound = vi.spyOn(SendBack.prototype, 'reviewRound');
+    });
+
+    afterEach(() => reviewRound.mockRestore());
+
+    const stalls = () => vi.mocked(recordEvent).mock.calls.filter(([event]) => event.type === 'review.stalled');
+
+    it('posts nothing and records no stall when the bridge recorded the merge after it', async () => {
+      vi.mocked(newestGithubDeliveryAbout).mockResolvedValue({ updatedAt: '2026-12-17T08:40:03Z', state: 'closed', deliveryId: 'delivery-merged-446' });
+      const { webhooks, github } = bridge();
+
+      await webhooks.receive('pull_request_review', review('open') as never, 'delivery-old-review');
+
+      expect(github.comment).not.toHaveBeenCalled();
+      expect(github.addLabels).not.toHaveBeenCalled();
+      expect(github.setCommitStatus).not.toHaveBeenCalled();
+      expect(reviewRound.mock.calls).toEqual([]);
+      expect(stalls()).toEqual([]);
+      expect(vi.mocked(newestGithubDeliveryAbout)).toHaveBeenCalledWith({
+        repositoryId: 4242,
+        kind: 'pull_request',
+        number: 446,
+        since: new Date('2026-12-16T09:50:00Z'),
+        except: 'event-1',
+      });
+      expect(skipped()).toEqual([
+        '[bridge] skipped delivery delivery-old-review (pull_request_review.submitted on janedoe/openadlc#446): #446 is closed (recorded by delivery delivery-merged-446, updated 2026-12-17T08:40:03Z)',
+      ]);
+    });
+
+    it('posts nothing when the delivery itself says the pull request is closed, with nothing recorded', async () => {
+      const { webhooks, github } = bridge();
+
+      await webhooks.receive('pull_request_review', review('closed') as never, 'delivery-closed-review');
+
+      expect(github.comment).not.toHaveBeenCalled();
+      expect(github.addLabels).not.toHaveBeenCalled();
+      expect(reviewRound.mock.calls).toEqual([]);
+      expect(stalls()).toEqual([]);
+      expect(skipped()).toEqual([
+        '[bridge] skipped delivery delivery-closed-review (pull_request_review.submitted on janedoe/openadlc#446): #446 is closed, as the delivery itself says',
+      ]);
+    });
+
+    it.each([
+      ['the newest record says it is open', { updatedAt: '2026-12-17T08:40:03Z', state: 'open', deliveryId: 'delivery-push' }],
+      ['it closed before it was reopened', { updatedAt: '2026-12-15T08:40:03Z', state: 'closed', deliveryId: 'delivery-closed-before' }],
+      ['nothing is recorded', null],
+    ])('is handled as before when %s', async (_case, newest) => {
+      vi.mocked(newestGithubDeliveryAbout).mockResolvedValue(newest);
+      const { webhooks } = bridge();
+
+      await webhooks.receive('pull_request_review', review('open') as never, 'delivery-current-review');
+
+      expect(reviewRound.mock.calls).toHaveLength(1);
+      expect(skipped()).toEqual([]);
+    });
+  });
+
+  describe('a stage label on an issue the board has in Done', () => {
+    const OLD = '2026-12-16T10:02:11Z';
+
+    function deliver(action: 'labeled' | 'unlabeled', options: { updatedAt?: string | undefined; label: string; labels: readonly string[] }) {
+      const moveStage = vi.fn(async () => ({ moved: true }));
+      const sendBack = { fromPerson: vi.fn(async () => undefined), reviewRound: vi.fn(async () => undefined) };
+      const webhooks = new Webhooks(
+        {} as never,
+        { moveStage } as never,
+        {} as never,
+        {} as never,
+        { staff: async () => undefined } as never,
+        {} as never,
+        null,
+        null,
+        null,
+        null,
+        null,
+        sendBack as never,
+      );
+      const received = webhooks.receive(
+        'issues',
+        {
+          action,
+          repository: REPOSITORY,
+          sender: { login: 'janedoe' },
+          label: { name: options.label },
+          issue: {
+            author_association: 'COLLABORATOR',
+            number: 438,
+            title: 'Replace the stopped-tunnel card',
+            body: '',
+            state: 'open',
+            labels: options.labels.map((name) => ({ name })),
+            html_url: 'https://github.com/janedoe/openadlc/issues/438',
+            ...(options.updatedAt ? { updated_at: options.updatedAt } : {}),
+          },
+        } as never,
+        `delivery-${action}-438`,
+      );
+      return { received, moveStage, sendBack };
+    }
+
+    beforeEach(() => {
+      store.bots = [];
+      store.issue = { number: 438, stage: 'done', labels: ['adlc:done'] };
+    });
+
+    it.each([
+      ['labeled', 'adlc:review', ['adlc:review']],
+      ['unlabeled', 'adlc:done', ['adlc:review']],
+    ] as const)('changes nothing on an old %s delivery the bridge recorded a newer one after', async (action, label, labels) => {
+      vi.mocked(newestGithubDeliveryAbout).mockResolvedValue({ updatedAt: '2026-12-17T08:40:03Z', state: 'closed', deliveryId: 'delivery-closed-438' });
+      const { received, moveStage, sendBack } = deliver(action, { updatedAt: OLD, label, labels });
+      await received;
+
+      expect(vi.mocked(issues.upsertIssue)).not.toHaveBeenCalled();
+      expect(vi.mocked(issues.setIssueLabels)).not.toHaveBeenCalled();
+      expect(moveStage).not.toHaveBeenCalled();
+      expect(sendBack.fromPerson).not.toHaveBeenCalled();
+      expect(vi.mocked(newestGithubDeliveryAbout)).toHaveBeenCalledWith({
+        repositoryId: 4242,
+        kind: 'issue',
+        number: 438,
+        since: new Date('2026-12-16T09:52:11Z'),
+        except: 'event-1',
+      });
+      expect(skipped()).toEqual([
+        `[bridge] skipped delivery delivery-${action}-438 (issues.${action} on janedoe/openadlc#438): its issue.updated_at ${OLD} is older than 2026-12-17T08:40:03Z, the newest the bridge has recorded for it (delivery delivery-closed-438)`,
+      ]);
+    });
+
+    type Newest = Awaited<ReturnType<typeof newestGithubDeliveryAbout>>;
+    const cases: [string, string | undefined, () => Promise<Newest>][] = [
+      ['its updated_at equals the newest recorded', OLD, async () => ({ updatedAt: OLD, state: 'open', deliveryId: 'delivery-first' })],
+      ['its updated_at is newer than everything recorded', '2026-12-18T01:00:00Z', async () => ({ updatedAt: OLD, state: 'open', deliveryId: 'delivery-first' })],
+      ['it carries no updated_at', undefined, async () => ({ updatedAt: '2026-12-17T08:40:03Z', state: 'closed', deliveryId: 'delivery-closed-438' })],
+      ['nothing is recorded about the issue', OLD, async () => null],
+      [
+        'what was recorded cannot be read',
+        OLD,
+        async () => {
+          throw new Error('connection terminated');
+        },
+      ],
+    ];
+    it.each(cases)('is handled as before when %s', async (_case, updatedAt, newest) => {
+      vi.mocked(newestGithubDeliveryAbout).mockImplementation(newest as never);
+      const { received, sendBack } = deliver('labeled', { updatedAt, label: 'adlc:review', labels: ['adlc:review'] });
+      await received;
+
+      // A person moving the card back, as today.
+      expect(sendBack.fromPerson).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(issues.upsertIssue)).toHaveBeenCalledTimes(1);
+      expect(skipped()).toEqual([]);
+    });
+  });
+
+  it('still opens the round of a push to an open pull request, whatever was recorded about it', async () => {
+    vi.mocked(newestGithubDeliveryAbout).mockResolvedValue({ updatedAt: '2026-12-19T00:00:00Z', state: 'closed', deliveryId: 'delivery-later' });
+    const open = vi.fn(async () => ({ taskId: 'task-review' }));
+    const webhooks = new Webhooks(
+      { automationBot: null, humans: [] } as never,
+      {
+        actors: { asBot: async () => null },
+        moveStage: async () => ({ moved: true }),
+        decideReviewers: () => ({ reviewers: ['openadlc-cipher-janedoe', 'openadlc-sydney-janedoe'], lead: 'openadlc-sydney-janedoe', reasons: {}, humanReviewRequired: false }),
+        closingIssueLabels: async () => [],
+        requestReviewers: async () => undefined,
+        humansRequiredFor: async () => ({ rules: null, required: [] }),
+        setHumanReviewLabels: async () => undefined,
+        dropUnneededHumanRequests: async () => undefined,
+        computeReviewGate: () => ({ state: 'pending', description: 'waiting on openadlc-cipher-janedoe' }),
+        cannotReviewHere: async () => new Map(),
+        setReviewGate: async () => undefined,
+        dismissStaleApprovals: async () => [],
+      } as never,
+      {} as never,
+      { gateDescription: async (description: string) => description, open } as never,
+      {} as never,
+      {} as never,
+    );
+
+    await webhooks.receive(
+      'pull_request',
+      {
+        action: 'synchronize',
+        before: 'e0'.repeat(20),
+        repository: REPOSITORY,
+        sender: { login: 'openadlc-atlas-janedoe' },
+        pull_request: {
+          author_association: 'COLLABORATOR',
+          number: 2,
+          state: 'open',
+          updated_at: '2026-12-18T00:00:00Z',
+          draft: false,
+          head: { ref: 'agent/openadlc-atlas-janedoe/1-issue-1', sha: 'abc123', repo: { full_name: 'janedoe/openadlc' } },
+          base: { ref: 'main' },
+          labels: [],
+        },
+      } as never,
+      'delivery-push-2',
+    );
+
+    expect(vi.mocked(recordEvent).mock.calls.filter(([event]) => event.type === 'review.round_opened')).toHaveLength(1);
+    expect(vi.mocked(newestGithubDeliveryAbout)).not.toHaveBeenCalled();
+    expect(skipped()).toEqual([]);
   });
 });

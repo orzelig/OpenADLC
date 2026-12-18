@@ -66,6 +66,7 @@ export {
   pruneGithubDeliveries,
   hasEventOfType,
   lastEventAt,
+  newestGithubDeliveryAbout,
   listUnprocessedEventsOfType,
   lastGithubDelivery,
   lastJobRuns,
