@@ -1,5 +1,5 @@
 import { cookies, headers } from 'next/headers';
-import { SESSION_COOKIE, sessionRefusal } from './sign-in';
+import { sessionRefusal } from './sign-in';
 
 /*
  * What the console puts on a call to the bridge so the bridge knows who is
@@ -85,7 +85,7 @@ function build(incoming: Headers): Record<string, string> {
  * here, where the action runs, before that secret is attached.
  */
 export async function requireLocalSession(): Promise<void> {
-  const refusal = await sessionRefusal(async () => (await cookies()).get(SESSION_COOKIE)?.value);
+  const refusal = await sessionRefusal(async (name) => (await cookies()).get(name)?.value);
   if (refusal) throw new Error(refusal.message);
 }
 

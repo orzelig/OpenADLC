@@ -42,8 +42,13 @@ makes anywhere else is the terminal socket, which goes straight to hostd.
 On a local install the console has a sign-in of its own (`src/lib/sign-in.ts`).
 `openadlc up` prints a link, `/signin?token=…`, and `openadlc console-link`
 prints a fresh one; `src/app/signin/route.ts` turns a valid token into a
-`openadlc_session` cookie and sends the browser to the board. Both are HMACs
-under the console secret, checked with Web Crypto, so nothing is stored.
+session cookie and sends the browser to the board. Both are HMACs under the
+console secret, checked with Web Crypto, so nothing is stored. The cookie is
+named `openadlc_session_<8 hex>`, the hex an HMAC of its own label under the
+console secret (`sessionCookieName`), so two installs on one host name keep
+separate sessions: browsers ignore the port. An update from a version that set
+`openadlc_session` asks every browser to sign in once with
+`openadlc console-link`; the old cookie is neither read nor cleared.
 `src/middleware.ts` answers every other path with 401 until the browser has
 that cookie, and with 503 when the console was started without
 `OPENADLC_CONSOLE_SECRET`. Behind IAP (`OPENADLC_IDENTITY_MODE_EXPECTED=iap`)

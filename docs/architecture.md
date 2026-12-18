@@ -1543,6 +1543,24 @@ task's session, rather than waiting for the role's next task
   this, the round stayed on the old head, every seat's task on it counted as
   asked, and the gate waited on seats nobody asked
   (docs/adr/0110-a-push-with-no-delivery-is-taken-up-by-the-gate-sweep.md).
+- **A late delivery is judged against the newest one recorded.** A
+  redelivery carries its payload as GitHub first made it, with the state and
+  labels of that moment. So before it dispatches, `Webhooks.receive` asks
+  what the newest other delivery stored in `events` said about the same issue
+  or pull request (`newestGithubDeliveryAbout`). It matches the repository by
+  its GitHub id and looks no further back than the delivery's own time less
+  ten minutes. An `issues.labeled` or `issues.unlabeled` whose
+  `issue.updated_at` is strictly earlier than the newest recorded is skipped.
+  So is any `pull_request_review` on a pull request that the payload says is
+  closed, or that the newest record says is closed and is not older than the
+  payload (an older close was followed by a reopen). A skip writes one log
+  line, `skipped delivery …`, and marks the event processed. It posts
+  nothing, audits nothing and moves no card. The check fails open: no
+  timestamp, no repository id, nothing recorded or a failed read is handled
+  as before. Records are kept for `OPENADLC_EVENT_RETENTION_DAYS`; set below
+  GitHub's three days, a redelivery can outlive the record it needs and is
+  handled as before
+  (docs/adr/0112-a-late-delivery-is-judged-against-the-newest-one-the-bridge-recorded.md).
 - **The reconciler** (every 15 minutes) compares GitHub with the board and
   repairs what a missed delivery left wrong: an issue never heard of, a stage
   changed by hand, a merge whose delivery never came (the issue GitHub closed

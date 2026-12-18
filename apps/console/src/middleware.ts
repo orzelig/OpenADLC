@@ -1,4 +1,4 @@
-import { SESSION_COOKIE, cookieFrom, sessionRefusal } from './lib/sign-in';
+import { cookieFrom, sessionRefusal } from './lib/sign-in';
 
 /**
  * A page elsewhere may not change anything through the console's own API.
@@ -50,7 +50,7 @@ export async function middleware(request: Request): Promise<Response | undefined
  * `sessionRefusal`'s; a console without its secret says so on `/signin` too.
  */
 async function signInRefusal(request: Request, path: string): Promise<Response | undefined> {
-  const refusal = await sessionRefusal(() => cookieFrom(request.headers.get('cookie'), SESSION_COOKIE));
+  const refusal = await sessionRefusal((name) => cookieFrom(request.headers.get('cookie'), name));
   if (!refusal || (refusal.status === 401 && path === '/signin')) return undefined;
   const { status, message } = refusal;
   return path.startsWith('/api/') ? Response.json({ error: message }, { status }) : text(message, status);

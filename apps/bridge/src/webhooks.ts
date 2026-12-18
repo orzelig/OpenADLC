@@ -14,6 +14,7 @@ import {
   localCiRuns,
   listUnprocessedEventsOfType,
   markEventProcessed,
+  newestGithubDeliveryAbout,
   recordEvent,
   repos,
   securityReviews,
@@ -147,6 +148,13 @@ function fromFork(pr: { head: { repo?: { full_name?: string } | null } }, repoFu
  */
 const BY_THE_BRANCH = new Set(['synchronize', 'opened', 'reopened', 'ready_for_review', 'converted_to_draft', 'edited']);
 
+/**
+ * How far before a delivery's own GitHub time its newer records are looked
+ * for: the slack between GitHub's clock and the bridge's that the reconciler
+ * allows too. A newer delivery reached the bridge after its GitHub time.
+ */
+const LATE_DELIVERY_SLACK_MS = 10 * 60 * 1000;
+
 /** An edit by an author OpenADLC does not act for, to an issue a person vouched for: recorded, and not read. */
 export const ISSUE_EDIT_NOT_READ = 'issue.edit_not_read';
 
@@ -167,6 +175,8 @@ interface WebhookPayload {
     state_reason?: string | null;
     /** When it was opened, by GitHub's clock: its work item's place in line. */
     created_at?: string;
+    /** When GitHub last changed it, as of this delivery: how a late one is told from a current one (`stale`). */
+    updated_at?: string;
     /** `id` is the account's, which a login in `humans` is pinned to (`human-ids.ts`). */
     user?: { login: string; id?: number };
     author_association?: string;
@@ -190,6 +200,8 @@ interface WebhookPayload {
     merged_at?: string | null;
     state?: string;
     created_at?: string;
+    /** When GitHub last changed it, as of this delivery: how a late one is told from a current one (`stale`). */
+    updated_at?: string;
     labels: { name: string }[];
     html_url: string;
     user?: { login: string; id?: number };
@@ -485,6 +497,13 @@ export class Webhooks {
         await markEventProcessed(eventId);
         return;
       }
+      const why = await this.stale(event, payload, eventId);
+      if (why) {
+        const number = event === 'issues' ? payload.issue?.number : payload.pull_request?.number;
+        console.log(`[bridge] skipped delivery ${deliveryId ?? 'with no id'} (${type} on ${payload.repository?.full_name ?? 'no repository'}#${number ?? '?'}): ${why}`);
+        await markEventProcessed(eventId);
+        return;
+      }
       await this.dispatch(event, payload, attributed.signature, access === 'question only');
       await markEventProcessed(eventId);
       // An issue labelled, moved, opened or closed, a pull request merged or
@@ -494,6 +513,59 @@ export class Webhooks {
       const message = error instanceof Error ? error.message : String(error);
       await markEventProcessed(eventId, message);
       throw error;
+    }
+  }
+
+  /**
+   * Why a delivery is too late to act on, or null to handle it as it is.
+   *
+   * A redelivery carries its payload as GitHub first made it. On v0.1.48, 64
+   * redeliveries hours or days old arrived at once (#449): merged #446's old
+   * request for changes said `state: open`, reached the stall path with no
+   * lease, and the automation account commented on a merged pull request;
+   * #438's old `adlc:review` label moved its card from Done back to Review.
+   * The payload alone cannot tell, so it is judged against the newest
+   * delivery the bridge recorded about the same issue or pull request
+   * (ADR 0112):
+   *
+   * - `issues.labeled`/`unlabeled` whose `issue.updated_at` is strictly
+   *   earlier than the newest recorded. Equal is the same delivery again,
+   *   which is handled as before: GitHub's clock has one-second resolution.
+   * - Any `pull_request_review` on a pull request the payload says is closed,
+   *   or the newest record says is closed and is not older than the payload
+   *   (an older close was followed by a reopen).
+   *
+   * It fails open: no timestamp, no repository id, nothing recorded or a read
+   * that throws all answer null, so no delivery is dropped unjudged.
+   */
+  private async stale(event: string, payload: WebhookPayload, eventId: string): Promise<string | null> {
+    try {
+      const raw = payload.repository?.id as unknown;
+      const repositoryId =
+        (typeof raw === 'number' && Number.isSafeInteger(raw) && raw > 0) || (typeof raw === 'string' && /^\d+$/.test(raw)) ? (raw as number | string) : null;
+      const timeOf = (value: string | undefined): number => (value ? Date.parse(value) : Number.NaN);
+      if (event === 'issues' && (payload.action === 'labeled' || payload.action === 'unlabeled')) {
+        const issue = payload.issue;
+        const mine = timeOf(issue?.updated_at);
+        if (!issue || repositoryId === null || Number.isNaN(mine)) return null;
+        const newest = await newestGithubDeliveryAbout({ repositoryId, kind: 'issue', number: issue.number, since: new Date(mine - LATE_DELIVERY_SLACK_MS), except: eventId });
+        if (!newest || !(Date.parse(newest.updatedAt) > mine)) return null;
+        return `its issue.updated_at ${issue.updated_at} is older than ${newest.updatedAt}, the newest the bridge has recorded for it${newest.deliveryId ? ` (delivery ${newest.deliveryId})` : ''}`;
+      }
+      if (event === 'pull_request_review') {
+        const pull = payload.pull_request;
+        if (!pull) return null;
+        if (pull.state === 'closed') return `#${pull.number} is closed, as the delivery itself says`;
+        const mine = timeOf(pull.updated_at);
+        if (repositoryId === null || Number.isNaN(mine)) return null;
+        const newest = await newestGithubDeliveryAbout({ repositoryId, kind: 'pull_request', number: pull.number, since: new Date(mine - LATE_DELIVERY_SLACK_MS), except: eventId });
+        if (!newest || newest.state !== 'closed' || Date.parse(newest.updatedAt) < mine) return null;
+        return `#${pull.number} is closed (recorded by delivery ${newest.deliveryId ?? 'with no id'}, updated ${newest.updatedAt})`;
+      }
+      return null;
+    } catch (error) {
+      console.warn(`[bridge] whether a ${event} delivery is late could not be read, so it is handled as it is: ${error instanceof Error ? error.message : error}`);
+      return null;
     }
   }
 

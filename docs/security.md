@@ -1226,9 +1226,17 @@ invisible:
 In `local` mode the console has a sign-in of its own. `openadlc up` prints the
 console as a link, `http://127.0.0.1:47300/signin?token=…`, and `openadlc
 console-link` prints a fresh one. The token is an HMAC of its expiry under the
-console secret and works for an hour; opening it sets a `openadlc_session`
-cookie (HttpOnly, SameSite=Lax, thirty days) signed the same way under another
-label, so a link is never a session. Until a browser has that cookie the
+console secret and works for an hour; opening it sets an
+`openadlc_session_<8 hex>` cookie (HttpOnly, SameSite=Lax, host-only, thirty
+days) signed the same way under another label, so a link is never a session.
+The cookie's name is the install's own: the 8 hex are cut from an HMAC of a
+third label under the console secret, never a bare hash of it, because the name
+shows in logs and the browser's tools. Browsers keep cookies by host name and
+ignore the port, so two installs on 127.0.0.1 with one shared name signed each
+other out. An update from a version that set `openadlc_session` asks every
+browser to sign in once with `openadlc console-link`; the old cookie is not
+read, and not cleared, since on a shared host it may be another install's
+(docs/adr/0113-each-install-names-its-console-session-cookie-from-its-secret.md). Until a browser has that cookie the
 console answers every page, server action and `/api` route with 401, and only
 `/signin` with a page saying how to get a link. The middleware skips only the
 exact static paths `/_next/static/…`, `/_next/image` and `/favicon.ico`. A path

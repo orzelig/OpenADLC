@@ -193,6 +193,46 @@ export async function lastEventAt(type: string, fields: Record<string, string | 
 }
 
 /**
+ * What the newest GitHub delivery the bridge recorded about one issue or pull
+ * request said of it: its `updated_at`, its `state`, and the delivery's id.
+ * Null when none since `since` carried a parsable `updated_at`.
+ *
+ * A redelivery carries its payload as GitHub first made it, open state and old
+ * labels included. On v0.1.48, 64 redeliveries hours old put a merged pull
+ * request's old review through as a stall and moved a Done card back to
+ * Review (#449); only what the bridge recorded since can say they are old.
+ *
+ * The repository is matched by its GitHub id (ADR 0104), in the form the
+ * payload carried it. Which row is newest is judged here, with `Date.parse`,
+ * so one malformed `updated_at` is skipped instead of failing a cast in SQL.
+ */
+export async function newestGithubDeliveryAbout(input: {
+  repositoryId: number | string;
+  kind: 'issue' | 'pull_request';
+  number: number;
+  since: Date;
+  /** The event row of the delivery being judged, which is not its own record. */
+  except: string;
+}): Promise<{ updatedAt: string; state: string | null; deliveryId: string | null } | null> {
+  const match = { repository: { id: input.repositoryId }, [input.kind]: { number: input.number } };
+  const rows = await query<{ delivery_id: string | null; payload: Record<string, unknown> | null }>(
+    `select delivery_id, payload from events
+      where source = 'github' and at >= $1 and id <> $2 and payload @> $3::jsonb`,
+    [input.since, input.except, JSON.stringify(match)],
+  );
+  let newest: { at: number; updatedAt: string; state: string | null; deliveryId: string | null } | null = null;
+  for (const row of rows) {
+    const subject = row.payload?.[input.kind] as { updated_at?: unknown; state?: unknown } | undefined;
+    const updatedAt = typeof subject?.updated_at === 'string' ? subject.updated_at : null;
+    const at = updatedAt ? Date.parse(updatedAt) : Number.NaN;
+    if (!updatedAt || Number.isNaN(at)) continue;
+    if (newest && newest.at >= at) continue;
+    newest = { at, updatedAt, state: typeof subject?.state === 'string' ? subject.state : null, deliveryId: row.delivery_id };
+  }
+  return newest ? { updatedAt: newest.updatedAt, state: newest.state, deliveryId: newest.deliveryId } : null;
+}
+
+/**
  * The events of one type nothing has finished yet, oldest first.
  *
  * An event recorded unprocessed is work queued for later: the delivery that
