@@ -288,7 +288,7 @@ async function main() {
   const signedOut = await fetch(`${CONSOLE}/onboarding`, { redirect: 'manual' });
   check('the console refuses a browser that has not signed in', signedOut.status === 401, `${signedOut.status}`);
   const signedIn = await signIn();
-  check('the sign-in link sets a session', signedIn.status === 303 && signedIn.cookie.startsWith('openadlc_session='), `${signedIn.status}`);
+  check('the sign-in link sets a session', signedIn.status === 303 && /^openadlc_session_[0-9a-f]{8}=/.test(signedIn.cookie), `${signedIn.status}`);
   const session = { cookie: signedIn.cookie };
 
   // --------------------------------------------------------- the console page

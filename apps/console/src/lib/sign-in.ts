@@ -16,13 +16,26 @@
  * same token with node:crypto (`apps/cli/src/console-link.ts`); both tests
  * check one fixed vector, so the two cannot drift.
  *
+ * The cookie's name is the install's own, `openadlc_session_<8 hex>`
+ * (`sessionCookieName`). Browsers keep cookies by host name and ignore the
+ * port, so two installs with consoles on 127.0.0.1:47300 and 127.0.0.1:48300
+ * shared one `openadlc_session` cookie, each signed under its own secret:
+ * signing in to one replaced the other's with a value the other refused. The
+ * name is an HMAC under a label of its own, never a bare hash of the secret,
+ * because a cookie's name shows in logs and the browser's tools. The port is
+ * not in it: the console does not know its port, and a proxy changes it.
+ * `sessionRefusal` hands the name to whoever reads the cookie, so no caller
+ * names it (docs/adr/0113-each-install-names-its-console-session-cookie-from-its-secret.md).
+ *
  * Web Crypto only, never node:crypto: the middleware that checks the cookie
  * runs in Next's edge runtime.
  */
 
-export const SESSION_COOKIE = 'openadlc_session';
+export const SESSION_COOKIE_PREFIX = 'openadlc_session_';
 export const SIGN_IN_LABEL = 'openadlc-console-sign-in:';
 export const SESSION_LABEL = 'openadlc-console-session:';
+/** Differs from both labels above, so no link or session signature is ever a name, nor the reverse. */
+export const COOKIE_NAME_LABEL = 'openadlc-console-cookie-name:';
 export const SIGN_IN_LIFETIME_SECONDS = 60 * 60;
 export const SESSION_LIFETIME_SECONDS = 30 * 24 * 60 * 60;
 
@@ -52,6 +65,15 @@ export async function verify(secret: string, label: string, value: string, nowSe
   const signature = new Uint8Array((match[2] ?? '').match(/../g)!.map((pair) => parseInt(pair, 16)));
   // subtle.verify compares in constant time, so a near miss takes no longer to refuse.
   return crypto.subtle.verify('HMAC', await keyFor(secret), signature, encoder.encode(`${label}${match[1]}`));
+}
+
+/**
+ * `openadlc_session_` + the first 8 hex of HMAC-SHA256(secret, COOKIE_NAME_LABEL).
+ * No `exp` is signed: the name stays the same for the install's whole life.
+ */
+export async function sessionCookieName(secret: string): Promise<string> {
+  const signature = await crypto.subtle.sign('HMAC', await keyFor(secret), encoder.encode(COOKIE_NAME_LABEL));
+  return `${SESSION_COOKIE_PREFIX}${hex(signature).slice(0, 8)}`;
 }
 
 const nowInSeconds = () => Math.floor(Date.now() / 1000);
@@ -95,13 +117,17 @@ export const NO_SECRET_ADVICE =
  * nothing to check, because IAP signs people in, and the cookie is not read.
  * A console started without its secret cannot sign anybody in, and its calls
  * to the bridge would all be refused, so it says that whatever the cookie.
+ *
+ * `readCookie` is given the install's cookie name, so the callers read the
+ * one name the sign-in sets. A browser holding only the old
+ * `openadlc_session` is signed out, and signs in once again.
  */
 export async function sessionRefusal(
-  readCookie: () => string | undefined | Promise<string | undefined>,
+  readCookie: (name: string) => string | undefined | Promise<string | undefined>,
 ): Promise<{ status: 401 | 503; message: string } | undefined> {
   if (process.env.OPENADLC_IDENTITY_MODE_EXPECTED === 'iap') return undefined;
   const secret = process.env.OPENADLC_CONSOLE_SECRET ?? '';
   if (!secret) return { status: 503, message: NO_SECRET_ADVICE };
-  if (await validSession(secret, (await readCookie()) ?? '')) return undefined;
+  if (await validSession(secret, (await readCookie(await sessionCookieName(secret))) ?? '')) return undefined;
   return { status: 401, message: SIGN_IN_ADVICE };
 }

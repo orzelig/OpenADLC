@@ -1,4 +1,4 @@
-import { SESSION_COOKIE, SESSION_LIFETIME_SECONDS, SIGN_IN_ADVICE, sessionValue, validSignInToken } from '@/lib/sign-in';
+import { SESSION_LIFETIME_SECONDS, SIGN_IN_ADVICE, sessionCookieName, sessionValue, validSignInToken } from '@/lib/sign-in';
 
 /**
  * Where the link `openadlc up` and `openadlc console-link` print lands. A
@@ -9,6 +9,11 @@ import { SESSION_COOKIE, SESSION_LIFETIME_SECONDS, SIGN_IN_ADVICE, sessionValue,
  * SameSite=Lax, not Strict: GitHub returns from creating the app by a
  * top-level navigation to `/onboarding/app-created`, and a Strict cookie is
  * not sent on that, so onboarding would stop there.
+ *
+ * The cookie is named per install (`sessionCookieName`). The old
+ * `openadlc_session` is not cleared: on a host two installs share it may be
+ * the other install's, and clearing it would be the interference the per-install
+ * name ends. It is ignored, and expires on its own.
  */
 // Per request: the answer depends on the token and on the secret the console runs with.
 export const dynamic = 'force-dynamic';
@@ -21,7 +26,7 @@ export async function GET(request: Request) {
   if (secret && token && (await validSignInToken(secret, token))) {
     const secure = url.protocol === 'https:' || request.headers.get('x-forwarded-proto')?.split(',')[0]?.trim() === 'https';
     const cookie = [
-      `${SESSION_COOKIE}=${await sessionValue(secret)}`,
+      `${await sessionCookieName(secret)}=${await sessionValue(secret)}`,
       'Path=/',
       `Max-Age=${SESSION_LIFETIME_SECONDS}`,
       'HttpOnly',
