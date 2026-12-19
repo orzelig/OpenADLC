@@ -3,10 +3,13 @@ import {
   ProviderKeyRejected,
   aliasFamily,
   aliasesFor,
+  familyOfModel,
+  isAlias,
   listProviderModels,
   modelListCache,
   modelListKey,
   newestIn,
+  resolveModel,
   scrubSecret,
   sortNewestFirst,
   type AvailableModel,
@@ -71,7 +74,8 @@ export interface ModelAccountLogins {
   startLogin(accountId: string, identity: string): Promise<SubscriptionLogin>;
   loginStatus(accountId: string): Promise<SubscriptionLogin>;
   forgetLogin(accountId: string, identity: string): Promise<void>;
-  verifyAccount(accountId: string, identity: string): Promise<AccountCheck>;
+  /** Given a model, the one-line prompt goes to it rather than to the provider's small one. */
+  verifyAccount(accountId: string, identity: string, options?: { model?: string }): Promise<AccountCheck>;
   /** What an xAI seat's CLI lists, run by hostd with the seat's login. */
   accountModels(accountId: string): Promise<{ models: CliModel[] }>;
 }
@@ -395,6 +399,59 @@ export async function verifyModelAccount(
     error: check.ok ? null : message,
   });
   return { ok: check.ok, message, checkedAt: check.checkedAt, account: recorded };
+}
+
+/**
+ * Whether one model family on the account answers again: the one-line prompt
+ * of `verifyModelAccount`, sent to a model of that family, for the check that
+ * clears a family's usage-limit hold
+ * (docs/adr/0115-a-usage-limit-that-names-a-model-family-holds-only-that-family.md).
+ * On 2026-12-18 the check of a Fable hold called Haiku, which answered, and
+ * the held Fable task started into the same limit every 20 minutes.
+ *
+ * The model is the one the first held seat (by id) in the family thinks with;
+ * a `newest:` alias is resolved against what the account lists now, and with
+ * no seat, or none that resolves, `newest:<family>` is. Nothing is recorded on
+ * the account: a family at its limit is not the account failing, and writing
+ * that on it would show the whole account broken in Settings. A model that
+ * cannot be had is a failed answer naming no limit, so the hold stands.
+ */
+export async function checkAccountModel(
+  input: { id: string; family: string; seats: readonly { id: string; model: string }[]; actor: string },
+  deps: ModelAccountDeps,
+): Promise<AccountCheck> {
+  const account = await accountFor(input.id, deps);
+  const checkedAt = () => new Date().toISOString();
+  const seat = [...input.seats]
+    .filter((one) => familyOfModel(one.model, account.provider) === input.family)
+    .sort((a, b) => a.id.localeCompare(b.id))[0];
+  const wanted = [seat?.model, `newest:${input.family}`].filter((one): one is string => Boolean(one));
+
+  let model: string | null = null;
+  let why = `no ${input.family} model to check on this account`;
+  let listed: AvailableModel[] | null = null;
+  for (const configured of wanted) {
+    if (!isAlias(configured)) {
+      model = configured;
+      break;
+    }
+    try {
+      listed ??= (await listAccountModels(account.id, deps)).models;
+      const resolved = resolveModel(configured, listed).resolved;
+      if (familyOfModel(resolved, account.provider) === input.family) {
+        model = resolved;
+        break;
+      }
+    } catch (error) {
+      why = error instanceof Error ? error.message : String(error);
+    }
+  }
+  if (!model) return { ok: false, message: `the ${input.family} check could not choose a model: ${why}`, checkedAt: checkedAt() };
+
+  const check = await loginsOf(deps).verifyAccount(account.id, input.actor, { model });
+  // hostd scrubbed it already; once more by value, as `verifyModelAccount` does.
+  const secret = (await deps.secrets.get(modelAccountRef(account.id)).catch(() => null)) ?? '';
+  return { ok: check.ok, message: scrubSecret(check.message, secret), checkedAt: check.checkedAt };
 }
 
 /** One model a picker can offer. */

@@ -1,3 +1,4 @@
+import { limitFamilies } from '@openadlc/engines';
 import { redactSecrets, type ModelAccount } from '@openadlc/shared';
 
 /**
@@ -29,6 +30,8 @@ export interface UsageLimit {
   resetsAt: Date | null;
   /** Where the limit is raised, as the message linked it, only on a provider's own host. */
   url: string | null;
+  /** The one model family the limit names (`fable`), or null when it is the whole account's (`familyNamed`). */
+  family: string | null;
 }
 
 const WORDS_MAX = 300;
@@ -40,14 +43,46 @@ const WORDS_MAX = 300;
  */
 export const HELD_ON = 'held on model account';
 
-/** A held task's exit reason: `held on model account <id>: <words>`. */
-export function heldReason(accountId: string, words: string): string {
-  return `${HELD_ON} ${accountId}: ${words}`;
+/**
+ * A held task's exit reason: `held on model account <id>: <words>`, or
+ * `held on model account <id> for <family>: <words>` when the limit holds one
+ * model family on the account (ADR 0115).
+ */
+export function heldReason(accountId: string, words: string, family?: string | null): string {
+  return family ? `${HELD_ON} ${accountId} for ${family}: ${words}` : `${HELD_ON} ${accountId}: ${words}`;
 }
 
-/** The model account a held task's reason names, or null when it is not one. */
-export function heldAccountOf(reason: string | null | undefined): string | null {
-  return new RegExp(`^${HELD_ON} (\\S+?):`).exec(reason ?? '')?.[1] ?? null;
+/**
+ * The `model-limit` row a held task's reason waits on: `model-limit:<id>:<family>`
+ * for a family hold, `model-limit:<id>` for the whole account, or null when the
+ * reason is not a hold. A reason written before family holds names the whole
+ * account, and waits on its row as it did.
+ */
+export function heldRowOf(reason: string | null | undefined): string | null {
+  const match = new RegExp(`^${HELD_ON} (\\S+?)(?: for ([a-z][a-z0-9-]*))?:`).exec(reason ?? '');
+  if (!match?.[1]) return null;
+  return match[2] ? `model-limit:${match[1]}:${match[2]}` : `model-limit:${match[1]}`;
+}
+
+/** The family a held task's reason names, or null for a whole-account hold. */
+export function heldFamilyOf(reason: string | null | undefined): string | null {
+  return new RegExp(`^${HELD_ON} \\S+? for ([a-z][a-z0-9-]*):`).exec(reason ?? '')?.[1] ?? null;
+}
+
+/**
+ * The model family a limit's words name, or null when they name none or more
+ * than one. Only a family written directly before "limit", with at most one
+ * word of the limit's kind between ("your Fable limit resets Dec 23"): a
+ * family mentioned anywhere else says nothing about which is held, and a
+ * misread here holds the wrong seats. On 2026-12-18 a Fable limit was held as
+ * the whole account's, and a Haiku answer cleared it every 20 minutes.
+ */
+export function familyNamed(text: string, provider: ModelAccount['provider']): string | null {
+  const families = limitFamilies(provider);
+  if (families.length === 0) return null;
+  const pattern = new RegExp(`\\b(${families.join('|')})\\s+(?:(?:weekly|monthly|usage|session|spend(?:ing)?)\\s+)?limit\\b`, 'gi');
+  const named = new Set([...text.matchAll(pattern)].map((match) => (match[1] ?? '').toLowerCase()));
+  return named.size === 1 ? [...named][0]! : null;
 }
 
 /**
@@ -112,6 +147,7 @@ export function usageLimit(
     words: wordsOf(text),
     resetsAt: resetTime(text, now, options.zone ?? hostZone()),
     url: limitLink(text),
+    family: familyNamed(text, provider),
   };
 }
 

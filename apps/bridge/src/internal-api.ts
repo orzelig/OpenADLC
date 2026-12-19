@@ -36,6 +36,7 @@ import type { DiscoverService } from './discover.js';
 import { bodyDigest } from './attribution.js';
 import { STAMP_REFUSED, STAMP_SIGNED } from './health/checks/attribution.js';
 import { MODEL_LIMIT_CHECK, limitFailure } from './health/checks/model-limit.js';
+import { familyOfModel } from '@openadlc/engines';
 import { heldReason, usageLimit, type UsageLimit } from './usage-limit.js';
 import { asAutomation, automationBotName, automationLogin, findOwnOpenIssue } from './automation-bot.js';
 import { subjectClosed } from './gates.js';
@@ -520,7 +521,7 @@ export function registerInternalApi(
     const heldOn = state === 'failed' ? await limitOf(params.id ?? '', reason).catch(() => null) : null;
     if (heldOn) {
       state = 'held';
-      reason = heldReason(heldOn.account.id, heldOn.limit.words);
+      reason = heldReason(heldOn.account.id, heldOn.limit.words, heldOn.limit.family);
     }
     const task = await tasks.updateTaskState(params.id ?? '', state, {
       exitReason: reason,
@@ -536,8 +537,9 @@ export function registerInternalApi(
     }
     const ended = task;
 
-    // The account's hold: one row per account, so a second held task on it
-    // refreshes what the card says and keeps when the hold began.
+    // The account's hold: one row per account, or per family on it when the
+    // limit named one (ADR 0115), so a second held task on it refreshes what
+    // the card says and keeps when the hold began.
     if (heldOn && ended.state === 'held') {
       const at = new Date().toISOString();
       await deps.health
@@ -546,7 +548,13 @@ export function registerInternalApi(
           limitFailure(
             heldOn.account,
             heldOn.users,
-            { kind: heldOn.limit.kind, words: heldOn.limit.words, resetsAt: heldOn.limit.resetsAt?.toISOString() ?? null, url: heldOn.limit.url },
+            {
+              kind: heldOn.limit.kind,
+              words: heldOn.limit.words,
+              resetsAt: heldOn.limit.resetsAt?.toISOString() ?? null,
+              url: heldOn.limit.url,
+              family: heldOn.limit.family,
+            },
             { since: at, lastCheckedAt: at },
           ),
         )
@@ -1637,12 +1645,21 @@ async function limitOf(taskId: string, reason: string | null): Promise<{ account
   if (!task?.modelAccountId) return null;
   const account = await modelAccounts.get(task.modelAccountId);
   if (!account) return null;
-  const limit = usageLimit(reason, account.provider, new Date());
-  if (!limit) return null;
-  const users = (await bots.listBots()).filter((one) => one.modelAccountId === account.id);
+  const named = usageLimit(reason, account.provider, new Date());
+  if (!named) return null;
+  const bot = await bots.getBotById(task.botId);
+  // A limit that names a family holds that family alone (ADR 0115), but only
+  // when it is the family the task's own seat thinks with. A Fable message on
+  // an Opus seat's task held as Fable's would leave the task waiting on a
+  // family its seat is not in, which the recovery reads as moved and starts
+  // again into the same wall; held as the account's, it waits as before.
+  const family = named.family && familyOfModel(bot?.model, account.provider) === named.family ? named.family : null;
+  const limit: UsageLimit = { ...named, family };
+  const users = (await bots.listBots()).filter(
+    (one) => one.modelAccountId === account.id && (!family || familyOfModel(one.model, account.provider) === family),
+  );
   if (users.length > 0) return { account, users, limit };
   // Nobody thinks with it any more: the card still names the bot it held.
-  const bot = await bots.getBotById(task.botId);
   return { account, users: bot ? [bot] : [], limit };
 }
 

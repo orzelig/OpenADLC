@@ -759,6 +759,11 @@ asks you on the card, and the work waits for your answer. In detail:
    `stopped`, `done` and `failed`). It is never counted toward parking an
    issue, and the recovery starts it again once a check of the account passes
    (docs/adr/0096-a-model-accounts-usage-limit-is-a-health-row-and-its-tasks-end-held.md).
+   A limit whose words name one model family ("your Fable limit") is held as
+   `model-limit:<accountId>:<family>`. It passes over only the builders whose
+   model is in that family, and only a check calling a model of that family
+   clears it
+   (docs/adr/0115-a-usage-limit-that-names-a-model-family-holds-only-that-family.md).
    Otherwise the dispatcher **leases** the
    issue to that builder — the issue, the bot, the declared paths, an expiry —
    and the bridge opens an `implement` task. hostd clones the repository's

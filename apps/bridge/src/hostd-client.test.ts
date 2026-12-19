@@ -180,6 +180,16 @@ describe('the bridge asking hostd about a model account', () => {
     ]);
   });
 
+  it('sends the model a family’s check calls, and none for the account’s own check (ADR 0115)', async () => {
+    answer = { status: 200, body: { ok: true, message: 'answered: OK', checkedAt: 'now' } };
+
+    await client.verifyAccount(ACCOUNT, 'health:model-limit', { model: 'claude-fable-5-2' });
+    await client.verifyAccount(ACCOUNT, 'ada');
+
+    expect(JSON.parse(asked[0]?.body ?? '{}')).toEqual({ model: 'claude-fable-5-2' });
+    expect(JSON.parse(asked[1]?.body ?? '{}')).toEqual({});
+  });
+
   it('asks for an xAI seat’s models on the route hostd serves, with the install secret', async () => {
     answer = { status: 200, body: { models: [{ id: 'grok-4.7', createdAt: null, isDefault: true }] } };
 

@@ -16,6 +16,8 @@ const limitWorld = vi.hoisted(() => ({
   issues: [] as Record<string, unknown>[],
   fixed: [] as string[],
   now: null as Date | null,
+  /** The crew the model-limit check reads, when a test gives one; the builder alone otherwise. */
+  crew: null as Record<string, unknown>[] | null,
 }));
 
 vi.mock('@openadlc/db', async (importOriginal) => {
@@ -164,7 +166,7 @@ let bridge: Server;
 let bridgeUrl: string;
 /** The health checks the state route raises a usage limit on; only `model-limit` is registered. */
 let healthRegistry: import('./health/registry.js').HealthRegistry;
-const verifyAccount = vi.fn(async (_accountId: string) => ({ ok: false, message: 'still limited' }));
+const verifyAccount = vi.fn(async (_accountId: string, _family?: string) => ({ ok: false, message: 'still limited' }));
 
 beforeEach(async () => {
   const { registerInternalApi } = await import('./internal-api.js');
@@ -176,13 +178,14 @@ beforeEach(async () => {
   limitWorld.issues = [];
   limitWorld.fixed = [];
   limitWorld.now = null;
+  limitWorld.crew = null;
   healthRegistry = new HealthRegistry({
     checks: [
       modelLimitCheck({
         rows: async () => [...limitWorld.rows.values()] as never,
         accounts: async () => [SHARED_CLAUDE],
-        crew: async () => [ON_SHARED] as never,
-        verify: (account) => verifyAccount(account.id),
+        crew: async () => (limitWorld.crew ?? [ON_SHARED]) as never,
+        verify: (account, family) => (family ? verifyAccount(account.id, family) : verifyAccount(account.id)),
       }),
     ],
     store: {
@@ -2018,18 +2021,18 @@ describe('a task that ends on its model account’s usage limit (#395, ADR 0096)
    */
   async function onSharedAccount<T>(
     body: () => Promise<T>,
-    accounts: { thinksWith?: string; ranOn?: string | null } = {},
+    accounts: { thinksWith?: string; ranOn?: string | null; model?: string; others?: Record<string, unknown>[] } = {},
   ): Promise<T> {
     const { bots, modelAccounts, tasks } = await import('@openadlc/db');
     const thinksWith = accounts.thinksWith ?? 'acct-1';
     const ranOn = accounts.ranOn === undefined ? 'acct-1' : accounts.ranOn;
-    const seat = { ...ON_SHARED, modelAccountId: thinksWith };
+    const seat = { ...ON_SHARED, modelAccountId: thinksWith, ...(accounts.model ? { model: accounts.model } : {}) };
     const byId = vi.mocked(bots.getBotById).getMockImplementation();
     const list = vi.mocked(bots.listBots).getMockImplementation();
     const get = vi.mocked(modelAccounts.get).getMockImplementation();
     const task = vi.mocked(tasks.getTask).getMockImplementation()! as (id: string) => Promise<Record<string, unknown> | null>;
     vi.mocked(bots.getBotById).mockImplementation((async () => seat) as never);
-    vi.mocked(bots.listBots).mockImplementation((async () => [seat]) as never);
+    vi.mocked(bots.listBots).mockImplementation((async () => [seat, ...(accounts.others ?? [])]) as never);
     vi.mocked(modelAccounts.get).mockImplementation(
       (async (id: string) => (id === 'acct-1' ? SHARED_CLAUDE : id === 'acct-2' ? OTHER_CLAUDE : null)) as never,
     );
@@ -2165,5 +2168,72 @@ describe('a task that ends on its model account’s usage limit (#395, ADR 0096)
       { thinksWith: 'acct-1', ranOn: null },
     );
     expect(limitWorld.rows.size).toBe(0);
+  });
+
+  /**
+   * On 2026-12-18 the message named Fable's limit alone; held as the whole
+   * account's, it held the Opus seats too, and a Haiku check cleared it every
+   * 20 minutes (ADR 0115).
+   */
+  describe('when the limit names its seat’s model family', () => {
+    const FABLE_INCIDENT = "engine exited 1: You've hit your org's monthly spend limit · your Fable limit resets Dec 23, 5am (UTC)";
+    const OPUS_SEAT = { ...ON_SHARED, id: 'bot-opus', name: 'reviewer', model: 'claude-opus-4-1' };
+    const FABLE_SEAT = { ...ON_SHARED, id: 'bot-fable-2', name: 'designer', model: 'claude-fable-5-2' };
+
+    it('holds only that family on the account: the Fable seats, and not the Opus one', async () => {
+      const { tasks } = await import('@openadlc/db');
+      const { holdFor } = await import('@openadlc/dispatcher');
+
+      await onSharedAccount(
+        async () => {
+          await post('/internal/tasks/task-1/state', { state: 'failed', reason: FABLE_INCIDENT });
+          expect(vi.mocked(tasks.updateTaskState)).toHaveBeenLastCalledWith('task-1', 'held', {
+            exitReason: `held on model account acct-1 for fable: ${FABLE_INCIDENT}`,
+          });
+          expect([...limitWorld.rows.keys()]).toEqual(['model-limit:acct-1:fable']);
+          const row = limitWorld.rows.get('model-limit:acct-1:fable') as { state: string; title: string; facts: Record<string, unknown> };
+          expect(row.state).toBe('failing');
+          expect(row.title).toBe('Fable on the Anthropic subscription “Shared Claude” is at its spend limit');
+          expect(row.facts).toMatchObject({ accountId: 'acct-1', family: 'fable', heldName: 'Fable on the Anthropic subscription “Shared Claude”' });
+          expect(row.facts.botIds).toEqual(['bot-builder', 'bot-fable-2']);
+
+          const rows = (await healthRegistry.rows()) as never;
+          expect(holdFor({ ...ON_SHARED, model: 'newest:fable' }, 'openadlc', rows)).toMatch(/thinks with Fable on the Anthropic subscription/);
+          expect(holdFor(OPUS_SEAT, 'openadlc', rows)).toBeNull();
+        },
+        { model: 'newest:fable', others: [OPUS_SEAT, FABLE_SEAT] },
+      );
+    });
+
+    it('is cleared only by a check of that family, never by the account’s small model', async () => {
+      await onSharedAccount(
+        async () => {
+          await post('/internal/tasks/task-1/state', { state: 'failed', reason: FABLE_INCIDENT });
+          limitWorld.crew = [{ ...ON_SHARED, model: 'newest:fable' }, OPUS_SEAT];
+          verifyAccount.mockClear();
+          verifyAccount.mockResolvedValueOnce({ ok: true, message: 'ok' });
+          limitWorld.now = new Date(Date.now() + 16 * 60_000);
+          await healthRegistry.run({ ids: ['model-limit'] });
+          expect(verifyAccount.mock.calls).toEqual([['acct-1', 'fable']]);
+          expect(limitWorld.rows.get('model-limit:acct-1:fable')).toMatchObject({ state: 'ok' });
+        },
+        { model: 'newest:fable', others: [OPUS_SEAT] },
+      );
+    });
+
+    it('holds the whole account when the task’s own seat is not in the family named', async () => {
+      const { tasks } = await import('@openadlc/db');
+
+      await onSharedAccount(
+        async () => {
+          await post('/internal/tasks/task-1/state', { state: 'failed', reason: FABLE_INCIDENT });
+          expect(vi.mocked(tasks.updateTaskState)).toHaveBeenLastCalledWith('task-1', 'held', {
+            exitReason: `held on model account acct-1: ${FABLE_INCIDENT}`,
+          });
+          expect([...limitWorld.rows.keys()]).toEqual(['model-limit:acct-1']);
+        },
+        { model: 'claude-opus-4-1' },
+      );
+    });
   });
 });

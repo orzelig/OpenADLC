@@ -45,6 +45,47 @@ describe('a builder whose model account is at its usage limit', () => {
   });
 });
 
+/**
+ * On 2026-12-18 the message was "You've hit your org's monthly spend limit ·
+ * your Fable limit resets Dec 23": a limit on Fable alone, held as the whole
+ * account's, so its Opus seats were passed over too (ADR 0115).
+ */
+describe('a builder whose model family is at its usage limit', () => {
+  const fableHeld: HealthFacts = {
+    id: 'model-limit:acct-shared:fable',
+    state: 'failing',
+    facts: {
+      accountId: 'acct-shared',
+      accountName: 'the Anthropic subscription “Max”',
+      family: 'fable',
+      heldName: 'Fable on the Anthropic subscription “Max”',
+      kind: 'spend',
+      resetsAt: '2026-12-23T05:00:00.000Z',
+    },
+  };
+
+  it('is held back when its model is in the family, and the decision names the family', () => {
+    const reason = holdFor({ ...BUILDER, modelAccountId: 'acct-shared', model: 'newest:fable' }, 'openadlc-testbed', [fableHeld]);
+    expect(reason).toBe(
+      'openadlc-atlas-janedoe thinks with Fable on the Anthropic subscription “Max”, which is at its spend limit ' +
+        '(it says it resets 2026-12-23 05:00 UTC); nothing is leased to it until it works again',
+    );
+    expect(limitHold({ name: 'x', modelAccountId: 'acct-shared', model: 'claude-fable-5-2' }, [fableHeld])).toMatch(/^x thinks with Fable on/);
+  });
+
+  it('is not when its model is in another family on the same account, or on another account', () => {
+    expect(holdFor({ ...BUILDER, modelAccountId: 'acct-shared', model: 'claude-opus-4-1' }, 'openadlc-testbed', [fableHeld])).toBeNull();
+    expect(limitHold({ name: 'x', modelAccountId: 'acct-shared', model: null }, [fableHeld])).toBeNull();
+    expect(limitHold({ name: 'x', modelAccountId: 'acct-other', model: 'newest:fable' }, [fableHeld])).toBeNull();
+  });
+
+  it('holds every family while the whole account is at its limit', () => {
+    expect(holdFor({ ...BUILDER, modelAccountId: 'acct-shared', model: 'claude-opus-4-1' }, 'openadlc-testbed', [limited('acct-shared')])).toMatch(
+      /thinks with the Anthropic subscription “Shared Claude”, which is at its spend limit/,
+    );
+  });
+});
+
 describe('whether a builder is held back', () => {
   it('is, when its key is not on its account and the repository requires signed commits — and says why', () => {
     const reason = holdFor(BUILDER, 'openadlc-testbed', [signingKey('failing', { 'openadlc-testbed': true })]);

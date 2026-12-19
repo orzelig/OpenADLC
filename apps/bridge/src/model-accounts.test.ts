@@ -6,6 +6,7 @@ import { modelAccountRef, type SecretStore } from '@openadlc/github';
 import { ProviderKeyRejected, modelListCache } from '@openadlc/engines';
 import {
   addModelAccount,
+  checkAccountModel,
   listAccountModels,
   registerModelAccountRoutes,
   removeModelAccount,
@@ -780,5 +781,71 @@ describe('what a subscription can call, for a picker', () => {
     const used = deps({ accounts: { get: vi.fn(async () => GROK_SEAT) } });
 
     await expect(listAccountModels(ACCOUNT_ID, used)).rejects.toMatchObject({ status: 503 });
+  });
+});
+
+/**
+ * The check of one model family at its usage limit (ADR 0115). On 2026-12-18
+ * a Fable hold was checked with Haiku, which answered, and the held Fable task
+ * started into the same limit every 20 minutes.
+ */
+describe('checking one model family on an account', () => {
+  const LISTED = [
+    { id: 'claude-fable-5-2', createdAt: '2026-11-01T00:00:00Z' },
+    { id: 'claude-fable-5-1', createdAt: '2026-08-01T00:00:00Z' },
+    { id: 'claude-opus-4-1', createdAt: '2026-05-01T00:00:00Z' },
+    { id: 'claude-haiku-4-5-20251001', createdAt: '2025-10-01T00:00:00Z' },
+  ];
+
+  function keyed() {
+    const secrets = memory();
+    secrets.saved.set(modelAccountRef(ACCOUNT_ID), KEY);
+    const logins = hostd();
+    const used = { ...deps({ listModels: vi.fn(async () => LISTED), logins }, secrets) };
+    return { used, logins };
+  }
+
+  it('calls the newest model of the family a held seat floats on', async () => {
+    const { used, logins } = keyed();
+
+    const check = await checkAccountModel(
+      { id: ACCOUNT_ID, family: 'fable', seats: [{ id: 'bot-b', model: 'newest:fable' }, { id: 'bot-o', model: 'claude-opus-4-1' }], actor: 'health:model-limit' },
+      used,
+    );
+
+    expect(check.ok).toBe(true);
+    expect(logins.verifyAccount).toHaveBeenCalledWith(ACCOUNT_ID, 'health:model-limit', { model: 'claude-fable-5-2' });
+  });
+
+  it('calls the model the first held seat pins, by id', async () => {
+    const { used, logins } = keyed();
+
+    await checkAccountModel(
+      { id: ACCOUNT_ID, family: 'fable', seats: [{ id: 'bot-z', model: 'newest:fable' }, { id: 'bot-a', model: 'claude-fable-5-1' }], actor: 'health:model-limit' },
+      used,
+    );
+
+    expect(logins.verifyAccount).toHaveBeenCalledWith(ACCOUNT_ID, 'health:model-limit', { model: 'claude-fable-5-1' });
+  });
+
+  it('records nothing on the account, passed or failed', async () => {
+    const { used, logins } = keyed();
+    await checkAccountModel({ id: ACCOUNT_ID, family: 'fable', seats: [{ id: 'bot-b', model: 'newest:fable' }], actor: 'health:model-limit' }, used);
+    vi.mocked(logins.verifyAccount).mockResolvedValueOnce({ ok: false, message: 'your Fable limit resets Dec 23', checkedAt: '2026-12-18T12:00:00.000Z' });
+    const failed = await checkAccountModel({ id: ACCOUNT_ID, family: 'fable', seats: [{ id: 'bot-b', model: 'newest:fable' }], actor: 'health:model-limit' }, used);
+
+    expect(failed).toMatchObject({ ok: false, message: 'your Fable limit resets Dec 23' });
+    expect(used.accounts.recordVerification).not.toHaveBeenCalled();
+  });
+
+  it('answers a failure naming no limit when the account lists no model of the family, and calls nothing', async () => {
+    const { used, logins } = keyed();
+    used.listModels = vi.fn(async () => LISTED.filter((model) => !model.id.includes('fable')));
+
+    const check = await checkAccountModel({ id: ACCOUNT_ID, family: 'fable', seats: [{ id: 'bot-b', model: 'newest:fable' }], actor: 'health:model-limit' }, used);
+
+    expect(check.ok).toBe(false);
+    expect(check.message).toMatch(/could not choose a model/);
+    expect(logins.verifyAccount).not.toHaveBeenCalled();
   });
 });

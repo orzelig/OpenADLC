@@ -1100,6 +1100,64 @@ describe('verifying an account, under the docker driver', () => {
   });
 });
 
+/**
+ * The bridge's check of one model family at its usage limit (ADR 0115). On
+ * 2026-12-18 a Fable hold was checked with Haiku, which answered, and the
+ * held Fable task started into the same limit every 20 minutes.
+ */
+describe('verifying an account with a model of a family', () => {
+  it('asks the model it is given, in a container of its own', async () => {
+    const { spawn, runs, removals } = spawner((cli) => {
+      cli.say(CLAUDE_ANSWERED);
+      cli.exit(0);
+    });
+    const store = memory({ [modelAccountRef(SEAT)]: TOKEN });
+
+    const check = await service(claude, spawn, { store }).verify(SEAT, { model: 'claude-fable-5-2' });
+
+    expect(check.ok).toBe(true);
+    const args = runs()[0]?.args ?? [];
+    expect(args.slice(-2)).toEqual(['--model', 'claude-fable-5-2']);
+    expect(args).not.toContain('claude-haiku-4-5');
+    expect(removals()).toEqual([['rm', '-f', `openadlc-verify-${SEAT}-claude-fable-5-2`]]);
+  });
+
+  it('still asks Haiku with no model', async () => {
+    const { spawn, runs } = spawner((cli) => {
+      cli.say(CLAUDE_ANSWERED);
+      cli.exit(0);
+    });
+    const store = memory({ [modelAccountRef(SEAT)]: TOKEN });
+
+    await service(claude, spawn, { store }).verify(SEAT);
+
+    expect(runs()[0]?.args.slice(-2)).toEqual(['--model', 'claude-haiku-4-5']);
+  });
+
+  it('refuses a model of another provider, or one that is not an id, before anything runs', async () => {
+    const { spawn, calls } = spawner();
+    const store = memory({ [modelAccountRef(SEAT)]: TOKEN });
+    const logins = service(claude, spawn, { store });
+
+    await expect(logins.verify(SEAT, { model: 'gpt-5' })).rejects.toMatchObject({ status: 400 });
+    await expect(logins.verify(SEAT, { model: 'claude-fable; rm -rf /' })).rejects.toMatchObject({ status: 400 });
+    expect(calls).toHaveLength(0);
+  });
+
+  it('runs apart from the account’s own check asked at the same time', async () => {
+    const { spawn, runs } = spawner((cli) => {
+      cli.say(CLAUDE_ANSWERED);
+      setTimeout(() => cli.exit(0), 5);
+    });
+    const store = memory({ [modelAccountRef(SEAT)]: TOKEN });
+    const logins = service(claude, spawn, { store });
+
+    await Promise.all([logins.verify(SEAT, { model: 'claude-fable-5-2' }), logins.verify(SEAT)]);
+
+    expect(runs().map((run) => run.args.at(-1)).sort()).toEqual(['claude-fable-5-2', 'claude-haiku-4-5']);
+  });
+});
+
 describe('reading what `grok models` lists', () => {
   it('takes each id in grok’s order, and which one is its default', () => {
     expect(parseGrokModels(GROK_MODELS)).toEqual({

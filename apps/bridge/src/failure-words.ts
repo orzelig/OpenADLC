@@ -3,8 +3,8 @@ import { PERMISSION_NAMES } from '@openadlc/shared';
 import { ACCOUNTS_STEP, RECONNECT, accountInWords, accountTrouble, atStart, stepHref, stepNamed } from './health/words.js';
 import { NO_PULL_REQUEST, NOTHING_PUSHED } from './build-left.js';
 import { NO_REVIEW, NOT_POSTED } from './review-left.js';
-import { limitInWords } from './health/checks/model-limit.js';
-import { HELD_ON, limitLink, usageLimit } from './usage-limit.js';
+import { familyInWords, limitInWords } from './health/checks/model-limit.js';
+import { HELD_ON, heldFamilyOf, limitLink, usageLimit } from './usage-limit.js';
 
 /**
  * Why a task stopped, as the person who has to do something about it reads it.
@@ -125,7 +125,12 @@ export function explainFailure(reason: string | null | undefined, context: Failu
     const kind = usageLimit(raw, account?.provider ?? 'anthropic', context.now ?? new Date())?.kind;
     const who = account ? accountInWords(account) : 'its model account';
     const url = limitLink(raw);
-    const sentence = `Held: ${who} is at its ${limitInWords(kind)}. It starts again by itself once the account works.`;
+    // One family's hold (ADR 0115): the account's other models work, so the
+    // sentence names the family, and what it waits on is that family answering.
+    const family = heldFamilyOf(raw);
+    const sentence = family
+      ? `Held: ${familyInWords(family)} on ${who} is at its ${limitInWords(kind)}. It starts again by itself once ${familyInWords(family)} answers on the account.`
+      : `Held: ${who} is at its ${limitInWords(kind)}. It starts again by itself once the account works.`;
     return { sentence, action: url ? { kind: 'open_url', label: 'Raise the limit', url } : null, raw };
   }
 
