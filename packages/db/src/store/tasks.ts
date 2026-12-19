@@ -32,6 +32,7 @@ interface TaskRow {
   base_context?: ContextDocument[] | null;
   takes_messages?: boolean | null;
   model_account_id?: string | null;
+  model?: string | null;
 }
 
 export interface TaskRecord extends Task {
@@ -78,11 +79,19 @@ export interface TaskRecord extends Task {
    * another one, if a person moved the seat while the task ran.
    */
   modelAccountId?: string | null;
+  /**
+   * The model id its session ran on, as hostd resolved it and wrote it while
+   * marking the task running; null before then and for a task from before
+   * migration 0178. A seat standing in on a fallback family runs another
+   * model than its own, and a limit it hits holds the family of this model,
+   * not its seat's (docs/adr/0116). Optional, as `modelAccountId` is.
+   */
+  model?: string | null;
 }
 
 const COLUMNS = `id, bot_id, repo_id, kind, subject_type, subject_ref, lease_id, state, skill,
          worktree, branch, tmux_session, container, cost_cap_usd, cost_usd, billed, unbilled_usd, round,
-         started_at, ended_at, exit_reason, created_at, auto_retried_at, base_ref, base_context, host_id, takes_messages, paused_at, model_account_id`;
+         started_at, ended_at, exit_reason, created_at, auto_retried_at, base_ref, base_context, host_id, takes_messages, paused_at, model_account_id, model`;
 
 const SELECT = `
   select ${COLUMNS}
@@ -120,6 +129,7 @@ function toTask(row: TaskRow): TaskRecord {
     takesMessages: row.takes_messages ?? null,
     pausedAt: row.paused_at?.toISOString() ?? null,
     modelAccountId: row.model_account_id ?? null,
+    model: row.model ?? null,
   };
 }
 
@@ -516,6 +526,12 @@ export async function updateTaskState(
     hostId?: string | null;
     /** Said by the runner with `running`; cleared whenever the task leaves running. */
     takesMessages?: boolean | null;
+    /**
+     * The model its session was started on, as hostd resolved it. Written only
+     * on the way into running, with `model_account_id`; a resume starts a new
+     * session and says again.
+     */
+    model?: string | null;
   } = {},
 ): Promise<TaskRecord | null> {
   const row = await queryOne<TaskRow>(
@@ -543,6 +559,10 @@ export async function updateTaskState(
        model_account_id = case when $2 = 'running' and state <> 'running'
          then (select b.model_account_id from bots b where b.id = tasks.bot_id)
          else model_account_id end,
+       -- The model it runs on, in the same write: the seat's own, or its
+       -- fallback family's while its family is held (docs/adr/0116). The
+       -- runner's own running leaves it, as above.
+       model = case when $2 = 'running' and state <> 'running' then $11 else model end,
        updated_at = now()
      where id = $1 and state = any($9::text[])
      returning ${COLUMNS}`,
@@ -559,6 +579,7 @@ export async function updateTaskState(
       patch.hostId ?? null,
       TASK_STATE_FROM[state] ?? [],
       patch.takesMessages ?? null,
+      patch.model ?? null,
     ],
   );
   return row ? toTask(row) : null;

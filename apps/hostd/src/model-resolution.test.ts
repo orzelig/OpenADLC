@@ -339,3 +339,41 @@ describe('resolving a bot on a subscription', () => {
     ).rejects.toThrow('an OpenAI subscription cannot list models, so newest:codex cannot be resolved — pin a model id');
   });
 });
+
+describe('a seat standing in on its fallback family (docs/adr/0116)', () => {
+  const fableSeat = (partial: Partial<TaskModelBot> = {}) => bot({ name: 'system-engineer', model: 'newest:fable', ...partial });
+
+  it('runs the newest model of the fallback family on the seat’s own account, and the seat’s own choice is untouched', async () => {
+    const seat = fableSeat();
+    const account = vi.fn(async () => ({ id: ACCOUNT, provider: 'anthropic' as const, kind: 'key' as const }));
+
+    const choice = await resolveTaskModel(seat, deps({ account }), { standIn: { family: 'fable', fallback: 'opus' } });
+
+    expect(choice.model).toBe('claude-opus-5');
+    expect(choice.modelAlias).toBe('newest:opus');
+    expect(choice.account?.id).toBe(ACCOUNT);
+    expect(account).toHaveBeenCalledWith(ACCOUNT);
+    expect(seat.model).toBe('newest:fable');
+  });
+
+  it('runs the seat’s own model when there is no stand-in', async () => {
+    const listModels = async () => [...ANTHROPIC, { id: 'claude-fable-5-2', createdAt: '2026-05-01' }];
+    expect((await resolveTaskModel(fableSeat(), deps({ listModels }))).model).toBe('claude-fable-5-2');
+    expect((await resolveTaskModel(fableSeat(), deps({ listModels }), { standIn: null })).model).toBe('claude-fable-5-2');
+  });
+
+  it('fails the task naming the fallback and the account when the account has no model of that family, and runs nothing else', async () => {
+    const listModels = async () => [{ id: 'claude-sonnet-5', createdAt: '2026-03-01' }];
+
+    const started = resolveTaskModel(fableSeat(), deps({ listModels }), { standIn: { family: 'fable', fallback: 'opus' } });
+
+    await expect(started).rejects.toBeInstanceOf(ModelUnavailable);
+    await expect(started).rejects.toThrow(`system-engineer is held on Fable, and its fallback Opus has nothing on ${ACCOUNT}`);
+  });
+
+  it('refuses a fallback the seat’s engine has no family of', async () => {
+    await expect(resolveTaskModel(fableSeat(), deps(), { standIn: { family: 'fable', fallback: 'codex' } })).rejects.toThrow(
+      /not a model family claude runs/,
+    );
+  });
+});

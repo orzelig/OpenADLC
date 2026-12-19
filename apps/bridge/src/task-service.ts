@@ -1,8 +1,9 @@
-import { audit, bots, costs, hasEventOfType, health, hosts, lastEventAt, leases, recordEvent, repos, spendingLimits, tasks, threads, withAdvisoryLock, workItems } from '@openadlc/db';
+import { audit, bots, costs, hasEventOfType, health, hosts, lastEventAt, leases, recordEvent, repos, settings, spendingLimits, tasks, threads, withAdvisoryLock, workItems } from '@openadlc/db';
+import { familyOfModel } from '@openadlc/engines';
 import { githubDidNotAnswer } from '@openadlc/github';
 import { attachmentsForTask } from './attachment-routes.js';
 import { stoppedByTheBridge } from './bridge-stops.js';
-import { botAtStart, discoverRunPrefixOf, hasEnded, headerFor, leaseExpiryFrom, maxTasksOf, pathMatches, resolveBotRef, sameLogin, seatOf, withoutHeader, type ContextDocument, type HumanReviewRule, type Task, type TaskKind } from '@openadlc/shared';
+import { MODEL_FALLBACKS_KEY, botAtStart, discoverRunPrefixOf, failingRows, hasEnded, parseModelFallbacks, seatRoute, headerFor, leaseExpiryFrom, maxTasksOf, pathMatches, resolveBotRef, sameLogin, seatOf, withoutHeader, type ContextDocument, type HumanReviewRule, type Task, type TaskKind } from '@openadlc/shared';
 import type { Actors } from './actors.js';
 import type { BridgeConfig } from './config.js';
 import type { Context } from './context.js';
@@ -655,6 +656,49 @@ export class TaskService {
    */
   discoverContext: (subjectRef: string) => Promise<ContextDocument[]> = async (subjectRef) => (await import('./discover.js')).discoverContext(subjectRef);
 
+  /** The install's held-family fallbacks (docs/adr/0116); none when the setting cannot be read. Replaced in tests. */
+  modelFallbacks: () => Promise<Record<string, string>> = async () =>
+    parseModelFallbacks(await settings.getSetting(MODEL_FALLBACKS_KEY).catch(() => null));
+
+  /**
+   * Whether a seat's next session stands in on its fallback family, decided
+   * now, before each start and resume, from the same rule the dispatcher and
+   * the blockers read (`seatRoute`, docs/adr/0116). Null runs its own model:
+   * a `held` route is the blockers' to refuse, and a read that fails sends
+   * no stand-in, which is how a seat ran before fallbacks.
+   */
+  async standInFor(seat: { modelAccountId?: string | null; model?: string | null }): Promise<{ family: string; fallback: string } | null> {
+    if (!seat.modelAccountId) return null;
+    try {
+      const fallbacks = await this.modelFallbacks();
+      if (Object.keys(fallbacks).length === 0) return null;
+      const route = seatRoute({ accountId: seat.modelAccountId, family: familyOfModel(seat.model) }, failingRows(await health.listHealth()), fallbacks);
+      return route.run === 'stand-in' ? { family: route.family, fallback: route.fallback } : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * The record of a task started on a fallback family: the model it ran on,
+   * from hostd's answer, and the family it stands in for. What a person
+   * reads to know a Fable seat's work was done by Opus.
+   */
+  private async auditStandIn(
+    task: { id: string },
+    seat: { name: string; modelAccountId?: string | null },
+    standIn: { family: string; fallback: string } | null,
+    model: string | undefined,
+  ): Promise<void> {
+    if (!standIn) return;
+    await audit({
+      actor: 'bridge',
+      action: 'task.model_stand_in',
+      target: task.id,
+      payload: { taskId: task.id, bot: seat.name, model: model ?? null, family: standIn.family, fallback: standIn.fallback, accountId: seat.modelAccountId ?? null },
+    }).catch((error: unknown) => console.warn(`[bridge] could not audit ${seat.name}'s stand-in: ${error instanceof Error ? error.message : error}`));
+  }
+
   /** Whether a subject is closed on GitHub. Not when it cannot be read: the task resumes as it would have. */
   private async subjectIsClosed(repoFullName: string, number: number): Promise<boolean> {
     try {
@@ -753,7 +797,10 @@ export class TaskService {
    * row that cannot be read holds nobody back: a check that has not said is
    * not a failure.
    */
-  async blocked(seats: readonly { id: string; name: string; modelAccountId?: string | null }[], repoName: string | null): Promise<Map<string, Blocker[]>> {
+  async blocked(
+    seats: readonly { id: string; name: string; modelAccountId?: string | null; model?: string | null }[],
+    repoName: string | null,
+  ): Promise<Map<string, Blocker[]>> {
     const blocked = new Map<string, Blocker[]>();
     if (seats.length === 0) return blocked;
     // A seat a person paused from Crew takes no new work, scripted or not: it
@@ -775,8 +822,11 @@ export class TaskService {
     } catch {
       return blocked;
     }
+    // A seat whose family is held but whose fallback is clear stands in, and
+    // is not blocked (docs/adr/0116).
+    const fallbacks = await this.modelFallbacks();
     for (const seat of seats) {
-      const blockers = blockersOf(rows, seat, repoName, { scripted });
+      const blockers = blockersOf(rows, seat, repoName, { scripted, fallbacks });
       if (blockers.length > 0) blocked.set(seat.name, [...(blocked.get(seat.name) ?? []), ...blockers]);
     }
     return blocked;
@@ -1467,6 +1517,10 @@ export class TaskService {
       return { taskId: task.id, session: null, error: why };
     }
 
+    // Its route of this moment: its own model, or its fallback family's
+    // while its own is held (docs/adr/0116).
+    const standIn = await this.standInFor(bot);
+
     try {
       const started = await this.hostd.startTask({
         taskId: task.id,
@@ -1486,7 +1540,9 @@ export class TaskService {
         postHeader,
         ...(reviewMode ? { reviewMode } : {}),
         ...(reviewLens ? { reviewLens } : {}),
+        ...(standIn ? { standIn } : {}),
       });
+      await this.auditStandIn(task, bot, standIn, started.model);
       return { taskId: task.id, session: started.session };
     } catch (error) {
       // No host had room after all: busy, not failed. The row goes, so no
@@ -1752,7 +1808,12 @@ export class TaskService {
           // reason once the wait is over (the catch below).
           if (began === null) throw Object.assign(new Error(waiting.reason), { noAnswer: true });
         }
-        return this.hostd.resumeTask(taskId, context, postHeader, files, reviewMode, reviewLens);
+        // A resume is a new session, and takes the route of this moment.
+        const standIn = seat ? await this.standInFor(seat) : null;
+        if (!standIn) return this.hostd.resumeTask(taskId, context, postHeader, files, reviewMode, reviewLens);
+        const resumed = await this.hostd.resumeTask(taskId, context, postHeader, files, reviewMode, reviewLens, standIn);
+        if (seat) await this.auditStandIn({ id: taskId }, seat, standIn, resumed.model);
+        return resumed;
       };
       if (task) {
         if ((await this.names.withBot(task.botId, resume)) === null) return;

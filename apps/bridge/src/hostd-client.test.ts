@@ -350,6 +350,22 @@ describe('the bridge starting or resuming a task', () => {
     expect(bodies[1]).toMatchObject({ reviewMode: 'blocking', reviewLens: 'security' });
     expect(bodies[2]).not.toHaveProperty('reviewLens');
   });
+
+  it('sends a stand-in on a start and on a resume, reads back the model hostd started on, and sends none when the seat runs its own', async () => {
+    answer = { status: 200, body: { session: 'atlas/implement-task1', worktree: '/work/wt', model: 'claude-opus-5-5' } };
+    const standIn = { family: 'fable', fallback: 'opus' };
+
+    const started = await client.startTask({ taskId: 'task-1', bot: 'atlas', repo: 'widgets', kind: 'implement', subjectRef: 'widgets#1', skill: 'implement', standIn });
+    const resumed = await client.resumeTask('task-1', [], undefined, undefined, undefined, undefined, standIn);
+    await client.resumeTask('task-2', []);
+
+    expect(started.model).toBe('claude-opus-5-5');
+    expect(resumed.model).toBe('claude-opus-5-5');
+    const bodies = asked.map((one) => JSON.parse(one.body ?? '{}') as Record<string, unknown>);
+    expect(bodies[0]).toMatchObject({ standIn });
+    expect(bodies[1]).toMatchObject({ standIn });
+    expect(bodies[2]).not.toHaveProperty('standIn');
+  });
 });
 
 describe('the bridge asking hostd for a task’s local CI', () => {

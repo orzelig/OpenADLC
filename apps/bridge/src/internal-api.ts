@@ -1649,11 +1649,17 @@ async function limitOf(taskId: string, reason: string | null): Promise<{ account
   if (!named) return null;
   const bot = await bots.getBotById(task.botId);
   // A limit that names a family holds that family alone (ADR 0115), but only
-  // when it is the family the task's own seat thinks with. A Fable message on
-  // an Opus seat's task held as Fable's would leave the task waiting on a
-  // family its seat is not in, which the recovery reads as moved and starts
-  // again into the same wall; held as the account's, it waits as before.
-  const family = named.family && familyOfModel(bot?.model, account.provider) === named.family ? named.family : null;
+  // when it is the family of the model the task ran on. A Fable message on
+  // an Opus task held as Fable's would leave the task waiting on a family it
+  // is not in, which the recovery reads as moved and starts again into the
+  // same wall; held as the account's, it waits as before.
+  //
+  // The model it ran on is the task's own (`tasks.model`): a Fable seat
+  // standing in on Opus (docs/adr/0116) that hits Opus's limit holds Opus,
+  // not the whole account. Only a task from before migration 0178 has none,
+  // and is read by its seat's model, as ADR 0115 read every task.
+  const ranOn = task.model ?? bot?.model;
+  const family = named.family && familyOfModel(ranOn, account.provider) === named.family ? named.family : null;
   const limit: UsageLimit = { ...named, family };
   const users = (await bots.listBots()).filter(
     (one) => one.modelAccountId === account.id && (!family || familyOfModel(one.model, account.provider) === family),

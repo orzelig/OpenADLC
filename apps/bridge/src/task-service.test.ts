@@ -289,6 +289,83 @@ describe('a review seat’s part and lens', () => {
   });
 });
 
+describe('a seat whose held family has a fallback (docs/adr/0116)', () => {
+  const FABLE_SEAT = { id: 'bot-fable', name: 'system-engineer', slot: 'builder', displayName: 'System engineer', role: 'implement', engine: 'claude', model: 'newest:fable', modelAccountId: 'acct-1' };
+  const fableHeld = { id: 'model-limit:acct-1:fable', state: 'failing', title: 'Fable is at its spend limit', detail: 'Held.', facts: { family: 'fable' } };
+
+  function standing(fallbacks: Record<string, string>) {
+    const startTask = vi.fn(async (_input: object) => ({ session: 'system-engineer/pr-review-task2', worktree: 'w', model: 'claude-opus-5-5' }));
+    const resumeTask = vi.fn(async (..._args: unknown[]) => ({ session: 'system-engineer/pr-review-task1', model: 'claude-opus-5-5' }));
+    const tasksService = new TaskService(
+      { costs: { perTaskCapUsd: 15, monthlyCapUsd: 1500 }, review: { maxRounds: 3, sendBack: { maxPerEdge: 2, maxPerIssue: 6 }, reviewers: [] } } as unknown as BridgeConfig,
+      { startTask, resumeTask } as unknown as HostdClient,
+      { forSubject: async () => [] } as unknown as Context,
+    );
+    tasksService.modelFallbacks = async () => fallbacks;
+    return { startTask, resumeTask, tasksService };
+  }
+
+  beforeEach(() => {
+    store.crew = [FABLE_SEAT];
+    store.health = [fableHeld];
+    vi.mocked(audit).mockClear();
+    vi.mocked(tasks.getTask).mockResolvedValue({ id: 'task-1', botId: 'bot-fable', repoId: null, kind: 'review', subjectRef: 'api#2', skill: 'pr-review' } as never);
+  });
+  afterEach(() => {
+    store.crew = [];
+    store.health = [];
+    vi.mocked(tasks.createTask).mockClear();
+  });
+
+  const standInAudits = () => vi.mocked(audit).mock.calls.filter(([entry]) => entry.action === 'task.model_stand_in').map(([entry]) => entry.payload);
+
+  it('starts and resumes it on the fallback while its family is held, and audits each with the model hostd ran', async () => {
+    const { startTask, resumeTask, tasksService } = standing({ fable: 'opus' });
+
+    const opened = await tasksService.open({ bot: 'system-engineer', kind: 'review', subjectType: 'pr', subjectRef: 'api#2', skill: 'pr-review' });
+    await tasksService.resume('task-1');
+
+    expect(opened.session).toBe('system-engineer/pr-review-task2');
+    expect(startTask).toHaveBeenCalledWith(expect.objectContaining({ standIn: { family: 'fable', fallback: 'opus' } }));
+    expect(resumeTask.mock.calls[0]?.[6]).toEqual({ family: 'fable', fallback: 'opus' });
+    expect(standInAudits()).toEqual([
+      { taskId: 'task-2', bot: 'system-engineer', model: 'claude-opus-5-5', family: 'fable', fallback: 'opus', accountId: 'acct-1' },
+      { taskId: 'task-1', bot: 'system-engineer', model: 'claude-opus-5-5', family: 'fable', fallback: 'opus', accountId: 'acct-1' },
+    ]);
+  });
+
+  it('sends no stand-in and audits nothing once its family is clear', async () => {
+    store.health = [{ ...fableHeld, state: 'ok' }];
+    const { startTask, resumeTask, tasksService } = standing({ fable: 'opus' });
+
+    await tasksService.open({ bot: 'system-engineer', kind: 'review', subjectType: 'pr', subjectRef: 'api#2', skill: 'pr-review' });
+    await tasksService.resume('task-1');
+
+    expect(startTask.mock.calls[0]?.[0]).not.toHaveProperty('standIn');
+    expect(resumeTask.mock.calls[0]).toHaveLength(6);
+    expect(standInAudits()).toEqual([]);
+  });
+
+  it('refuses the start as held with no fallback set, as before', async () => {
+    const { startTask, tasksService } = standing({});
+
+    await expect(tasksService.open({ bot: 'system-engineer', kind: 'review', subjectType: 'pr', subjectRef: 'api#2', skill: 'pr-review' })).rejects.toThrow(
+      /at its usage limit/,
+    );
+    expect(startTask).not.toHaveBeenCalled();
+  });
+
+  it('refuses the start as held when the fallback is held too', async () => {
+    store.health = [fableHeld, { id: 'model-limit:acct-1:opus', state: 'failing', title: null, detail: null }];
+    const { startTask, tasksService } = standing({ fable: 'opus', opus: 'sonnet' });
+
+    await expect(tasksService.open({ bot: 'system-engineer', kind: 'review', subjectType: 'pr', subjectRef: 'api#2', skill: 'pr-review' })).rejects.toThrow(
+      /at its usage limit/,
+    );
+    expect(startTask).not.toHaveBeenCalled();
+  });
+});
+
 describe('a Discover run’s context (#370)', () => {
   const DOCUMENTS = [
     { name: 'discover-run.md', title: 'The Discover run you are on', content: 'Repository: acme/api' },

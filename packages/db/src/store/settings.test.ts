@@ -90,3 +90,17 @@ describe('the review seats switched off', () => {
     expect(params).toEqual(['reviewSeatsOff', value, 'jane@example.com']);
   });
 });
+
+describe('the model fallbacks', () => {
+  // A held family's fallback (docs/adr/0116): kept in the database with the
+  // rest, so a backup carries it and a restore brings it back.
+  it('is a setting the store accepts, written and carried like the rest', async () => {
+    expect(isSettingKey('modelFallbacks')).toBe(true);
+    expect(LARGE_SETTING_KEYS).not.toContain('modelFallbacks');
+
+    const value = JSON.stringify({ fable: 'opus' });
+    await setSetting('modelFallbacks', value, 'jane@example.com');
+    const [, params] = vi.mocked(query).mock.calls[0] ?? [];
+    expect(params).toEqual(['modelFallbacks', value, 'jane@example.com']);
+  });
+});

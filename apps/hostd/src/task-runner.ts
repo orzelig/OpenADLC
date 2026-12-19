@@ -28,7 +28,7 @@ import type { ExecDriver, TaskComputer } from './drivers/types.js';
 import type { PnpmFill } from './pnpm-store.js';
 import { CONTAINER_RUNNER, DEFAULT_CPUS, DEFAULT_MEMORY_GB } from './drivers/docker.js';
 import { ensureLoginDir, loginFor } from './logins.js';
-import { resolveTaskModel, subscriptionModels, type SessionModel, type TaskModelAccount } from './model-resolution.js';
+import { resolveTaskModel, subscriptionModels, type SessionModel, type StandIn, type TaskModelAccount } from './model-resolution.js';
 import { reachableFromTask } from './reachable.js';
 import { SessionEnvMinter } from './session-env.js';
 import { forgetIfOver, stopForGoneSession } from './observer.js';
@@ -62,6 +62,12 @@ export interface StartTaskInput {
   reviewMode?: ReviewMode;
   /** A review task's lens, from config/review.yaml, which its brief states with its part. */
   reviewLens?: string;
+  /**
+   * The seat's family is at its limit and the bridge started it on its
+   * fallback family (`seatRoute`, docs/adr/0116): the newest model of
+   * `fallback` is resolved on the seat's own account in place of its model.
+   */
+  standIn?: StandIn | null;
 }
 
 /**
@@ -79,6 +85,8 @@ export interface StartedTask {
   session: string;
   worktree: string;
   branch: string | null;
+  /** The model its session was started on, as resolved: what the bridge audits a stand-in with. */
+  model: string;
 }
 
 /** What a resumption settles before it ends the old session; see `TaskRunner.resume`. */
@@ -189,11 +197,11 @@ export function taskModelChooser(
     account?: (id: string) => Promise<TaskModelAccount | null>;
     secret?: (ref: string) => Promise<string | null>;
   } = {},
-): (bot: Pick<Bot, 'name' | 'engine' | 'model' | 'modelAccountId'>) => Promise<SessionModel> {
+): (bot: Pick<Bot, 'name' | 'engine' | 'model' | 'modelAccountId'>, choice?: { standIn?: StandIn | null }) => Promise<SessionModel> {
   const cache = options.cache ?? modelListCache();
   const secret = options.secret ?? storedSecret;
   const { cliModels } = options;
-  return (bot) =>
+  return (bot, choice) =>
     resolveTaskModel(
       {
         name: bot.name,
@@ -218,6 +226,7 @@ export function taskModelChooser(
         cache,
         scripted: process.env.OPENADLC_SCRIPTED_ENGINES === '1',
       },
+      { standIn: choice?.standIn ?? null },
     );
 }
 
@@ -296,13 +305,13 @@ export class TaskRunner {
   /** This host's row, once hostd has registered it; written on each task it starts. */
   hostId: string | null = null;
   private readonly modelCache: ModelListCache;
-  private readonly chooseModel: (bot: Bot) => Promise<SessionModel>;
+  private readonly chooseModel: (bot: Bot, choice?: { standIn?: StandIn | null }) => Promise<SessionModel>;
 
   constructor(
     private readonly config: HostdConfig,
     private readonly driver: ExecDriver,
     private readonly tokens: TokenClient | null,
-    chooseModel?: (bot: Bot) => Promise<SessionModel>,
+    chooseModel?: (bot: Bot, choice?: { standIn?: StandIn | null }) => Promise<SessionModel>,
     /**
      * What an xAI subscription's CLI says it can call: `LoginService.models`.
      * Without it a grok seat has no list, so a pinned id is trusted and
@@ -510,7 +519,9 @@ export class TaskRunner {
     // put a model nobody selected into the ledger. The bot row is read here,
     // so a console change applies to this start and hostd does not restart.
     // A resumption has already resolved it, before ending the old session.
-    const choice = prepared?.model ?? (await this.chooseModel(bot));
+    // A seat standing in on its fallback family resolves that family's newest
+    // model on its own account; its row is read, never written (docs/adr/0116).
+    const choice = prepared?.model ?? (await this.chooseModel(bot, { standIn: input.standIn ?? null }));
 
     // Found even once it is removed from OpenADLC: nothing new is started in one,
     // so this is a paused task in it being resumed, and it resumes where it was.
@@ -787,6 +798,9 @@ export class TaskRunner {
       // container's labels cannot say which task it was claimed for.
       container: computer.container,
       hostId: this.hostId,
+      // What it runs on, which a limit it hits is held by: a stand-in's is
+      // another family than its seat's (docs/adr/0116).
+      model: choice.model,
     });
     // Refused: the task ended while it was starting — stopped, or failed by
     // the bridge — and an ended task stays ended. What was just made goes.
@@ -795,7 +809,7 @@ export class TaskRunner {
       throw new Error(`task ${input.taskId} had already ended by the time its session started`);
     }
 
-    return { taskId: input.taskId, session: `${bot.name}/${session}`, worktree, branch: handle ? branch : null };
+    return { taskId: input.taskId, session: `${bot.name}/${session}`, worktree, branch: handle ? branch : null, model: choice.model };
   }
 
   /** Where a task's files are fetched from: the bridge, unless a test says otherwise. */
@@ -889,6 +903,8 @@ export class TaskRunner {
     attachments?: TaskAttachment[],
     reviewMode?: ReviewMode,
     reviewLens?: string,
+    /** The route of this moment: a resume is a new session, and stands in or not as the bridge decided now. */
+    standIn?: StandIn | null,
   ): Promise<StartedTask> {
     const task = await tasks.getTask(taskId);
     if (!task) throw new Error(`unknown task ${taskId}`);
@@ -906,7 +922,7 @@ export class TaskRunner {
     // call used to be found only inside `start`, after `end` had removed the
     // worktree, so the task was left paused with nothing behind it. Refused
     // here, the task is as it was and the bridge fails it with the reason.
-    const choice = await this.chooseModel(bot);
+    const choice = await this.chooseModel(bot, { standIn: standIn ?? null });
     // Its GitHub token too. GitHub not answering the bridge's refresh is a
     // resume the bridge tries again later (`TaskService.resumeAnswered`).
     // Asked after `end`, such a refusal left the paused task's computer given
@@ -946,6 +962,7 @@ export class TaskRunner {
         ...(attachments && attachments.length > 0 ? { attachments } : {}),
         ...(reviewMode ? { reviewMode } : {}),
         ...(reviewLens ? { reviewLens } : {}),
+        ...(standIn ? { standIn } : {}),
       },
       { model: choice, githubToken },
     ).catch(async (error: unknown) => {

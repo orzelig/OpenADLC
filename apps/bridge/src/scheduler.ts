@@ -7,7 +7,7 @@ import type { Stacking } from './stacking.js';
 import type { ProjectMapRefresher } from './project-map.js';
 import type { UnlabeledIntake } from './unlabeled-intake.js';
 import { actsForOn } from './people.js';
-import { DEFAULT_PATH_POLICY, REVIEW_GATE_CHECK, actsFor, deliveryRulesFrom, envInt, type PathPolicy, type TaskKind, type TaskState, dedupeMarker, hasIgnoreLabel } from '@openadlc/shared';
+import { DEFAULT_PATH_POLICY, MODEL_FALLBACKS_KEY, REVIEW_GATE_CHECK, failingRows, parseModelFallbacks, seatRoute, actsFor, deliveryRulesFrom, envInt, type PathPolicy, type TaskKind, type TaskState, dedupeMarker, hasIgnoreLabel } from '@openadlc/shared';
 import { blockingOverlaps, type WorkInFlight } from '@openadlc/dispatcher';
 import { githubDidNotAnswer, type GitHubClient, type RedeliveryPass, type RefusedRedelivery } from '@openadlc/github';
 import { ATTENTION_WINDOW_DAYS, GITHUB_RETRY_CLAIM_MS, githubRetry, triedAgain } from './attention.js';
@@ -16,7 +16,7 @@ import { crewApprovedHead, type HostCheckService } from './host-check-service.js
 import type { ReleaseService } from './release-service.js';
 import { fastPathOf, pullAuthorOf, seatsWaitedOn, type Automation } from './automation.js';
 import { causeOfFailure, isPrerequisiteRow } from './health/checks/crew.js';
-import { MODEL_LIMIT_CHECK, limitRowOf } from './health/checks/model-limit.js';
+import { MODEL_LIMIT_CHECK } from './health/checks/model-limit.js';
 import { familyOfModel } from '@openadlc/engines';
 import { DEPLOY_PATH_BRANCH_PREFIX, REVIEW_ROUND_OPENED, endedBySendingBack, headInRepository, issueForSubject, issueNumberFromBranch, parseRef, stageOfTask } from './work.js';
 import { asAutomation, automationBotName, findOwnOpenIssue } from './automation-bot.js';
@@ -274,6 +274,12 @@ const DAY_MS = 24 * 60 * 60 * 1000;
  * thinks with another account: a seat moved to a working account is not left
  * waiting on the old one. The task started for it is not claimed, so one
  * held again is started again when the account next works.
+ *
+ * A seat whose family is held but whose install-set fallback family is clear
+ * stands in on it (`seatRoute`, docs/adr/0116): its held work is due at once,
+ * and starts on the fallback. While the route is `held` — no fallback, the
+ * fallback held too, or the whole account — nothing is started, so a hold
+ * cannot loop.
  */
 export async function retryAfterRecovery(fixed: readonly string[] | null, deps: RecoveryDeps): Promise<string[]> {
   const justFixed = fixed ? new Set(fixed.filter(isPrerequisiteRow)) : null;
@@ -304,6 +310,10 @@ export async function retryAfterRecovery(fixed: readonly string[] | null, deps: 
   const fixedAt = new Map(
     rows.filter((row) => isPrerequisiteRow(row.id) && row.state === 'ok' && row.fixedAt).map((row) => [row.id, Date.parse(row.fixedAt ?? '')]),
   );
+  // The install's held-family fallbacks, read once and only for work held on a limit.
+  let fallbacksNow: Promise<Record<string, string>> | null = null;
+  const fallbacks = () =>
+    (fallbacksNow ??= (async () => parseModelFallbacks(await settings.getSetting(MODEL_FALLBACKS_KEY)))().catch(() => ({})));
   const putRight = (cause: string, endedAt: number): boolean =>
     justFixed ? justFixed.has(cause) : (fixedAt.get(cause) ?? Number.NEGATIVE_INFINITY) > endedAt;
 
@@ -344,12 +354,16 @@ export async function retryAfterRecovery(fixed: readonly string[] | null, deps: 
     if (restartHeld && deps.restartPending?.()) continue;
     let movedAccount = false;
     let movedModel = false;
+    let standingIn = false;
     if (limitCause) {
       if (!seat) continue;
       // Its seat's account now, whichever it is, has to work, and so does the
-      // family its seat's model is in now, when a family is held on it.
+      // family its seat's model is in now, when a family is held on it —
+      // unless its fallback family is clear, which it then starts on.
       const seatFamily = familyOfModel(seat.model);
-      if (limitRowOf(await liveRows(), seat.modelAccountId, seatFamily)) continue;
+      const route = seatRoute({ accountId: seat.modelAccountId, family: seatFamily }, failingRows(await liveRows()), await fallbacks());
+      if (route.run === 'held') continue;
+      standingIn = route.run === 'stand-in';
       // `model-limit:<accountId>` or `model-limit:<accountId>:<family>` (ADR 0115).
       const [heldAccount, heldFamily] = limitCause.slice(MODEL_LIMIT_CHECK.length + 1).split(':');
       // Moved: another account, or another family than the one held. A seat
@@ -359,7 +373,7 @@ export async function retryAfterRecovery(fixed: readonly string[] | null, deps: 
       // A hold with no row at all — a restore, which brings back no health
       // rows — has nothing left to wait for.
       const known = (await liveRows()).some((row) => row.id === limitCause);
-      if (!movedAccount && !movedModel && known && !putRight(limitCause, endedAt)) continue;
+      if (!standingIn && !movedAccount && !movedModel && known && !putRight(limitCause, endedAt)) continue;
     } else if (healthCause ? !putRight(healthCause, endedAt) : !capHeld && !githubDue && !restartHeld) continue;
     const cause = healthCause ?? (capHeld ? SPENDING_CAP_CAUSE : restartHeld ? RESTART_CAUSE : GITHUB_UNANSWERED_CAUSE);
 
@@ -410,6 +424,8 @@ export async function retryAfterRecovery(fixed: readonly string[] | null, deps: 
             ? `${task.subjectRef}: ${retried.bot}’s ${task.kind} started, now that OpenADLC has restarted`
           : githubDue
             ? `${task.subjectRef}: ${retried.bot}’s ${task.kind} run again (retry ${githubDue.attempt} of ${githubDue.of}), as GitHub did not answer when it started`
+            : standingIn
+              ? `${task.subjectRef}: ${retried.bot}’s ${task.kind} run again on its fallback model family, while its own is at its limit`
             : movedAccount
               ? `${task.subjectRef}: ${retried.bot}’s ${task.kind} run again, now that it thinks with a model account that is not at its limit`
               : movedModel

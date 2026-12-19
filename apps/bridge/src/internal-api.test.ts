@@ -2021,7 +2021,7 @@ describe('a task that ends on its model account’s usage limit (#395, ADR 0096)
    */
   async function onSharedAccount<T>(
     body: () => Promise<T>,
-    accounts: { thinksWith?: string; ranOn?: string | null; model?: string; others?: Record<string, unknown>[] } = {},
+    accounts: { thinksWith?: string; ranOn?: string | null; model?: string; taskModel?: string | null; others?: Record<string, unknown>[] } = {},
   ): Promise<T> {
     const { bots, modelAccounts, tasks } = await import('@openadlc/db');
     const thinksWith = accounts.thinksWith ?? 'acct-1';
@@ -2038,7 +2038,7 @@ describe('a task that ends on its model account’s usage limit (#395, ADR 0096)
     );
     vi.mocked(tasks.getTask).mockImplementation((async (id: string) => {
       const row = await task(id);
-      return row ? { ...row, botId: 'bot-builder', modelAccountId: ranOn } : null;
+      return row ? { ...row, botId: 'bot-builder', modelAccountId: ranOn, ...(accounts.taskModel !== undefined ? { model: accounts.taskModel } : {}) } : null;
     }) as never);
     try {
       return await body();
@@ -2233,6 +2233,45 @@ describe('a task that ends on its model account’s usage limit (#395, ADR 0096)
           expect([...limitWorld.rows.keys()]).toEqual(['model-limit:acct-1']);
         },
         { model: 'claude-opus-4-1' },
+      );
+    });
+  });
+
+  /** A Fable seat standing in on Opus while Fable is held (docs/adr/0116). */
+  describe('when a task ran on a fallback family', () => {
+    const OPUS_INCIDENT = "engine exited 1: You've hit your org's monthly spend limit · your Opus limit resets Dec 23, 5am (UTC)";
+    const OPUS_SEAT = { ...ON_SHARED, id: 'bot-opus', name: 'reviewer', model: 'newest:opus' };
+
+    it('holds the family of the model it ran on, not its seat’s, nor the whole account', async () => {
+      const { tasks } = await import('@openadlc/db');
+
+      await onSharedAccount(
+        async () => {
+          await post('/internal/tasks/task-1/state', { state: 'failed', reason: OPUS_INCIDENT });
+          expect(vi.mocked(tasks.updateTaskState)).toHaveBeenLastCalledWith('task-1', 'held', {
+            exitReason: `held on model account acct-1 for opus: ${OPUS_INCIDENT}`,
+          });
+          expect([...limitWorld.rows.keys()]).toEqual(['model-limit:acct-1:opus']);
+          // Its users are the seats in that family on the account.
+          const row = limitWorld.rows.get('model-limit:acct-1:opus') as { facts: Record<string, unknown> };
+          expect(row.facts.botIds).toEqual(['bot-opus']);
+        },
+        { model: 'newest:fable', taskModel: 'claude-opus-5-5', others: [OPUS_SEAT] },
+      );
+    });
+
+    it('is read by its seat’s model when it has none, as a task from before migration 0178', async () => {
+      const { tasks } = await import('@openadlc/db');
+
+      await onSharedAccount(
+        async () => {
+          await post('/internal/tasks/task-1/state', { state: 'failed', reason: OPUS_INCIDENT });
+          expect(vi.mocked(tasks.updateTaskState)).toHaveBeenLastCalledWith('task-1', 'held', {
+            exitReason: `held on model account acct-1: ${OPUS_INCIDENT}`,
+          });
+          expect([...limitWorld.rows.keys()]).toEqual(['model-limit:acct-1']);
+        },
+        { model: 'newest:fable', taskModel: null, others: [OPUS_SEAT] },
       );
     });
   });

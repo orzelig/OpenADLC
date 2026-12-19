@@ -40,6 +40,12 @@ export interface HostdStartInput {
   reviewLens?: string;
   /** Where a new branch starts, `refs/heads/<name>`; the default branch when absent. */
   baseRef?: string;
+  /**
+   * The seat's family is at its limit and it starts on its fallback family
+   * (`seatRoute`, docs/adr/0116); hostd resolves the fallback's newest model
+   * on the seat's own account. Absent, the seat runs its own model.
+   */
+  standIn?: { family: string; fallback: string };
 }
 
 /** A host check as the bridge starts it on hostd; see hostd's `host-check.ts`. */
@@ -345,7 +351,8 @@ export class HostdClient {
     }
   }
 
-  async startTask(input: HostdStartInput): Promise<{ session: string; worktree: string }> {
+  /** `model` is what hostd resolved and started the session on; absent from a hostd from before it said. */
+  async startTask(input: HostdStartInput): Promise<{ session: string; worktree: string; model?: string }> {
     return this.call('POST', '/tasks', { body: input, timeoutMs: START_TIMEOUT_MS });
   }
 
@@ -356,7 +363,8 @@ export class HostdClient {
     attachments?: TaskAttachment[],
     reviewMode?: ReviewMode,
     reviewLens?: string,
-  ): Promise<{ session: string }> {
+    standIn?: { family: string; fallback: string } | null,
+  ): Promise<{ session: string; model?: string }> {
     return this.call('POST', `/tasks/${encodeURIComponent(taskId)}/resume`, {
       body: {
         context,
@@ -364,6 +372,7 @@ export class HostdClient {
         ...(attachments && attachments.length > 0 ? { attachments } : {}),
         ...(reviewMode ? { reviewMode } : {}),
         ...(reviewLens ? { reviewLens } : {}),
+        ...(standIn ? { standIn } : {}),
       },
       timeoutMs: START_TIMEOUT_MS,
     });

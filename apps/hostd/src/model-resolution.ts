@@ -1,5 +1,7 @@
 import {
+  ALIAS_FAMILIES,
   ENGINE_PROVIDER,
+  MODEL_ALIAS_PREFIX,
   isAlias,
   modelForSession,
   modelListKey,
@@ -142,14 +144,65 @@ export function subscriptionModels(
 }
 
 /**
+ * A seat standing in on its fallback family while its own is at its limit,
+ * as the bridge decided it (`seatRoute`, packages/shared/src/model-fallbacks.ts).
+ */
+export interface StandIn {
+  /** The seat's own family, which is held. */
+  family: string;
+  /** The family whose newest model the task runs on, on the seat's own account. */
+  fallback: string;
+}
+
+/** Why a stand-in hostd was sent cannot be, or null: a fallback the seat's engine has no family of. */
+export function standInRefusal(engine: EngineName, standIn: StandIn): string | null {
+  const families = ALIAS_FAMILIES[engine] ?? [];
+  if (!families.includes(standIn.fallback)) {
+    return `standIn.fallback ${standIn.fallback} is not a model family ${engine} runs (${families.join(', ') || 'none'})`;
+  }
+  if (standIn.fallback === standIn.family) return `standIn.fallback is the held family ${standIn.family} itself`;
+  return null;
+}
+
+function inWords(family: string): string {
+  return family.charAt(0).toUpperCase() + family.slice(1);
+}
+
+/**
  * The model this task will run, from the bot's current row.
  *
  * Called at the start of every task, so a console change is what the next
  * task sees without hostd being restarted. `ModelUnavailable` is the task's
  * failure: the message names what the account offers, and nothing is
  * substituted in its place.
+ *
+ * Given a stand-in, the newest model of the fallback family is resolved in
+ * place of the seat's model, on the seat's own account; the bot row is not
+ * read for its model and not changed (docs/adr/0116). An account with no
+ * model of that family fails the task saying so, rather than running some
+ * other model unannounced.
  */
-export async function resolveTaskModel(bot: TaskModelBot, deps: ResolveTaskModelDeps): Promise<SessionModel> {
+export async function resolveTaskModel(
+  bot: TaskModelBot,
+  deps: ResolveTaskModelDeps,
+  options: { standIn?: StandIn | null } = {},
+): Promise<SessionModel> {
+  const standIn = options.standIn ?? null;
+  if (!standIn || bot.engine === 'none') return resolveOwn(bot, deps);
+  const refused = standInRefusal(bot.engine, standIn);
+  if (refused) throw new ModelUnavailable(`${bot.name} cannot stand in: ${refused}`);
+  try {
+    return await resolveOwn({ ...bot, model: `${MODEL_ALIAS_PREFIX}${standIn.fallback}` }, deps);
+  } catch (error) {
+    if (!(error instanceof ModelUnavailable)) throw error;
+    const account = bot.modelAccountId ?? 'its model account';
+    throw new ModelUnavailable(
+      `${bot.name} is held on ${inWords(standIn.family)}, and its fallback ${inWords(standIn.fallback)} has nothing on ${account}: ${error.message}`,
+    );
+  }
+}
+
+async function resolveOwn(bot: TaskModelBot, deps: ResolveTaskModelDeps): Promise<SessionModel> {
   if (bot.engine === 'none') {
     if (bot.modelAccountId) {
       throw new ModelUnavailable(`${bot.name} does not run a model and cannot be assigned an account`);

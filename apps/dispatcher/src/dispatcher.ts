@@ -1,5 +1,5 @@
 import { audit, bots, costs, health, hosts, ignoredIssues, issues, leases, listEventsOfType, recordEvent, repos, settings, spendingLimits, tasks } from '@openadlc/db';
-import { fetchJson, maxTasksOf, type CostsConfig, hasIgnoreLabel, hasNextLabel, hasPausedLabel } from '@openadlc/shared';
+import { MODEL_FALLBACKS_KEY, fetchJson, maxTasksOf, parseModelFallbacks, type CostsConfig, hasIgnoreLabel, hasNextLabel, hasPausedLabel } from '@openadlc/shared';
 import { DEFAULT_PATH_POLICY, deliveryRulesFrom, dependencyIsSatisfied, dependencyRepository, formatDependencyRef, missingForRouting, namesRepository, onlyExpectedPathsUnreadable, parseDependencyRefs, UNREADABLE_PATH_LINE, tooManyAttempts, type PathPolicy, type ShipsByRelease } from '@openadlc/shared';
 import { overlapKind, pathsOverlap } from './overlap.js';
 
@@ -493,6 +493,9 @@ export class Dispatcher {
     // passed over, and every builder while hostd is not answering. A table
     // that cannot be read holds nobody back.
     const checks: HealthFacts[] = await (async () => health.listHealth())().catch(() => []);
+    // A held family's seats start on its fallback family instead (docs/adr/0116);
+    // read once a pass. One that cannot be read is no fallback, as before.
+    const fallbacks = await (async () => parseModelFallbacks(await settings.getSetting(MODEL_FALLBACKS_KEY)))().catch(() => ({}));
     // Paused across the install, or held by a restore: nothing is leased,
     // and nothing is taken to be refused. Without the bridge's gate the stored
     // setting is read, and one that cannot be read holds everything.
@@ -563,7 +566,7 @@ export class Dispatcher {
           decisions.push({ repo: repo.name, issue: 0, bot: candidate.name, action: 'skipped', reason: seatPausedReason(candidate.name, seatPause) });
           continue;
         }
-        const held = holdFor(candidate, repo.name, checks, { scripted });
+        const held = holdFor(candidate, repo.name, checks, { scripted, fallbacks });
         if (held) {
           decisions.push({ repo: repo.name, issue: 0, bot: candidate.name, action: 'skipped', reason: held });
           continue;
