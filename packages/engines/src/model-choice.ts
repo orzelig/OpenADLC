@@ -201,6 +201,38 @@ export const ALIAS_FAMILIES: Partial<Record<EngineName, string[]>> = {
 };
 
 /**
+ * The families a usage limit on this provider's account can name, so that
+ * only that family is held (docs/adr/0115-a-usage-limit-that-names-a-model-family-holds-only-that-family.md).
+ * A provider with one family has nothing to tell apart, and its limits hold
+ * the whole account.
+ */
+export function limitFamilies(provider: ModelProvider): string[] {
+  const families = ALIAS_FAMILIES[PROVIDER_ENGINE[provider]] ?? [];
+  return families.length > 1 ? [...families] : [];
+}
+
+/**
+ * The family a seat's model is in, as a usage limit names it: `fable` for
+ * `newest:fable` and for `claude-fable-5-2`; null for a model in no family a
+ * limit can name. With no provider, every provider's families are read, which
+ * is what a reader with the seat and not its account has.
+ *
+ * The dispatcher keeps the same rule (`limitHold`, apps/dispatcher/src/hold.ts),
+ * which cannot import this package: keep the two in step.
+ */
+export function familyOfModel(model: string | null | undefined, provider?: ModelProvider): string | null {
+  if (!model) return null;
+  const families = provider
+    ? limitFamilies(provider)
+    : (Object.keys(PROVIDER_ENGINE) as ModelProvider[]).flatMap((one) => limitFamilies(one));
+  const alias = aliasFamily(model);
+  if (alias !== null) return families.includes(alias) ? alias : null;
+  const id = model.toLowerCase();
+  const named = families.filter((family) => id.includes(family));
+  return named.length === 1 ? named[0]! : null;
+}
+
+/**
  * Whose account can drive each engine. `claude` calls Anthropic and nothing
  * else, so an OpenAI key on it is a key the engine cannot present.
  */

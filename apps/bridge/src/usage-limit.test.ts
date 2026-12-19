@@ -1,11 +1,15 @@
 import { describe, expect, it } from 'vitest';
-import { limitLink, usageLimit } from './usage-limit.js';
+import { familyNamed, heldFamilyOf, heldReason, heldRowOf, limitLink, usageLimit } from './usage-limit.js';
 
 /** The message every session on the shared Claude account ended with on 2026-11-25. */
 export const INCIDENT =
   "engine exited 1: You've hit your org's monthly spend limit · ask your admin to raise it at https://claude.ai/admin-settings/usage · your weekly limit resets 11am (UTC)";
 
 const NOW = new Date('2026-11-25T14:00:00.000Z');
+
+/** The message a Fable seat ended with on 2026-12-18, which a Haiku check cleared every 20 minutes. */
+export const FABLE_INCIDENT =
+  "engine exited 1: You've hit your org's monthly spend limit · your Fable limit resets Dec 23, 5am (UTC)";
 
 describe('usageLimit', () => {
   it('reads the incident: the spend limit first, the weekly reset as the next 11:00 UTC, and the admin link', () => {
@@ -15,6 +19,7 @@ describe('usageLimit', () => {
       words: INCIDENT,
       resetsAt: new Date('2026-11-26T11:00:00.000Z'),
       url: 'https://claude.ai/admin-settings/usage',
+      family: null,
     });
   });
 
@@ -101,5 +106,52 @@ describe('usageLimit', () => {
     expect(limit?.words.length).toBeLessThanOrEqual(300);
     const short = usageLimit(`You've hit your org's monthly spend limit sk-ant-api03-${'a'.repeat(60)}`, 'anthropic', NOW);
     expect(short?.words).not.toContain('a'.repeat(60));
+  });
+});
+
+describe('the model family a limit names', () => {
+  it('reads the Fable incident as a spend limit on fable', () => {
+    const limit = usageLimit(FABLE_INCIDENT, 'anthropic', NOW);
+    expect(limit?.kind).toBe('spend');
+    expect(limit?.family).toBe('fable');
+    expect(limit?.resetsAt).toEqual(new Date('2026-12-23T05:00:00.000Z'));
+  });
+
+  it('reads no family from a weekly limit, or from one that names two', () => {
+    expect(usageLimit(INCIDENT, 'anthropic', NOW)?.family).toBeNull();
+    expect(usageLimit("You've hit your org's monthly spend limit · your Fable limit and your Opus limit reset Dec 23", 'anthropic', NOW)?.family).toBeNull();
+  });
+
+  it('reads one family named twice, and one word of the limit between', () => {
+    expect(familyNamed('Fable limit reached · your fable weekly limit resets', 'anthropic')).toBe('fable');
+    expect(familyNamed('your Opus usage limit resets', 'anthropic')).toBe('opus');
+  });
+
+  it('reads no family mentioned anywhere but before the limit', () => {
+    expect(familyNamed("You've hit your org's monthly spend limit while calling Fable", 'anthropic')).toBeNull();
+    expect(familyNamed('Fable is busy · limit reached', 'anthropic')).toBeNull();
+  });
+
+  it('reads none on a provider with one family', () => {
+    expect(usageLimit("You've hit your usage limit · your codex limit resets 3pm", 'openai', NOW)?.family).toBeNull();
+    expect(familyNamed('grok limit reached', 'xai')).toBeNull();
+  });
+});
+
+describe('a held reason and the row it waits on', () => {
+  it('names the family row for a family hold, and the account row for a whole-account one', () => {
+    const family = heldReason('acc-1', 'your Fable limit resets Dec 23', 'fable');
+    expect(family).toBe('held on model account acc-1 for fable: your Fable limit resets Dec 23');
+    expect(heldRowOf(family)).toBe('model-limit:acc-1:fable');
+    expect(heldFamilyOf(family)).toBe('fable');
+    const whole = heldReason('acc-1', 'your weekly limit resets 11am');
+    expect(whole).toBe('held on model account acc-1: your weekly limit resets 11am');
+    expect(heldRowOf(whole)).toBe('model-limit:acc-1');
+    expect(heldFamilyOf(whole)).toBeNull();
+  });
+
+  it('reads a reason written before family holds as the whole account', () => {
+    expect(heldRowOf("held on model account acc-1: You've hit your org's monthly spend limit · your Fable limit resets Dec 23")).toBe('model-limit:acc-1');
+    expect(heldRowOf('engine exited 1')).toBeNull();
   });
 });

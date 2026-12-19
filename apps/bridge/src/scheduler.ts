@@ -17,6 +17,7 @@ import type { ReleaseService } from './release-service.js';
 import { fastPathOf, pullAuthorOf, seatsWaitedOn, type Automation } from './automation.js';
 import { causeOfFailure, isPrerequisiteRow } from './health/checks/crew.js';
 import { MODEL_LIMIT_CHECK, limitRowOf } from './health/checks/model-limit.js';
+import { familyOfModel } from '@openadlc/engines';
 import { DEPLOY_PATH_BRANCH_PREFIX, REVIEW_ROUND_OPENED, endedBySendingBack, headInRepository, issueForSubject, issueNumberFromBranch, parseRef, stageOfTask } from './work.js';
 import { asAutomation, automationBotName, findOwnOpenIssue } from './automation-bot.js';
 import { effectiveConfig } from './effective-config.js';
@@ -293,7 +294,7 @@ export async function retryAfterRecovery(fixed: readonly string[] | null, deps: 
   const candidates = [...recent, ...heldList.filter((task) => !seen.has(task.id))];
   // Who each seat thinks with now, and what the checks say of it now, read
   // once and only for work held on a model account's limit.
-  let crewNow: Promise<Map<string, { modelAccountId: string | null; name: string }>> | null = null;
+  let crewNow: Promise<Map<string, { modelAccountId: string | null; name: string; model: string }>> | null = null;
   const seatOf = (botId: string) =>
     (crewNow ??= (async () => new Map((await bots.listBots()).map((bot) => [bot.id, bot] as const)))().catch(() => new Map()))
       .then((crew) => crew.get(botId) ?? null);
@@ -342,15 +343,23 @@ export async function retryAfterRecovery(fixed: readonly string[] | null, deps: 
     const restartHeld = !healthCause && !justFixed && heldForRestart(task.exitReason);
     if (restartHeld && deps.restartPending?.()) continue;
     let movedAccount = false;
+    let movedModel = false;
     if (limitCause) {
       if (!seat) continue;
-      // Its seat's account now, whichever it is, has to work.
-      if (limitRowOf(await liveRows(), seat.modelAccountId)) continue;
-      movedAccount = seat.modelAccountId !== limitCause.slice(MODEL_LIMIT_CHECK.length + 1);
+      // Its seat's account now, whichever it is, has to work, and so does the
+      // family its seat's model is in now, when a family is held on it.
+      const seatFamily = familyOfModel(seat.model);
+      if (limitRowOf(await liveRows(), seat.modelAccountId, seatFamily)) continue;
+      // `model-limit:<accountId>` or `model-limit:<accountId>:<family>` (ADR 0115).
+      const [heldAccount, heldFamily] = limitCause.slice(MODEL_LIMIT_CHECK.length + 1).split(':');
+      // Moved: another account, or another family than the one held. A seat
+      // moved from Fable to Opus is not left waiting on Fable.
+      movedAccount = seat.modelAccountId !== heldAccount;
+      movedModel = !movedAccount && heldFamily !== undefined && seatFamily !== heldFamily;
       // A hold with no row at all — a restore, which brings back no health
       // rows — has nothing left to wait for.
       const known = (await liveRows()).some((row) => row.id === limitCause);
-      if (!movedAccount && known && !putRight(limitCause, endedAt)) continue;
+      if (!movedAccount && !movedModel && known && !putRight(limitCause, endedAt)) continue;
     } else if (healthCause ? !putRight(healthCause, endedAt) : !capHeld && !githubDue && !restartHeld) continue;
     const cause = healthCause ?? (capHeld ? SPENDING_CAP_CAUSE : restartHeld ? RESTART_CAUSE : GITHUB_UNANSWERED_CAUSE);
 
@@ -403,6 +412,8 @@ export async function retryAfterRecovery(fixed: readonly string[] | null, deps: 
             ? `${task.subjectRef}: ${retried.bot}’s ${task.kind} run again (retry ${githubDue.attempt} of ${githubDue.of}), as GitHub did not answer when it started`
             : movedAccount
               ? `${task.subjectRef}: ${retried.bot}’s ${task.kind} run again, now that it thinks with a model account that is not at its limit`
+              : movedModel
+                ? `${task.subjectRef}: ${retried.bot}’s ${task.kind} run again, now that it thinks with a model that is not at its limit`
               : `${task.subjectRef}: ${retried.bot}’s ${task.kind} run again, now that ${cause} passes`,
       );
     } catch (error) {

@@ -112,6 +112,51 @@ describe('a seat whose model account is at its usage limit', () => {
   });
 });
 
+/**
+ * "You've hit your org's monthly spend limit · your Fable limit resets Dec 23"
+ * held the account's Opus seats too, on 2026-12-18 (ADR 0115).
+ */
+describe('a seat whose model family is at its usage limit', () => {
+  const fableHeld: HealthAnswer = {
+    id: 'model-limit:acct-1:fable',
+    state: 'failing',
+    title: 'Fable on the Anthropic subscription “Max” is at its spend limit',
+    detail: 'Seats on its other models keep working.',
+    facts: { accountId: 'acct-1', accountName: 'the Anthropic subscription “Max”', family: 'fable', heldName: 'Fable on the Anthropic subscription “Max”' },
+  };
+  const ON_FABLE = { ...SEAT, modelAccountId: 'acct-1', model: 'newest:fable' };
+  const ON_OPUS = { ...SEAT, modelAccountId: 'acct-1', model: 'claude-opus-4-1' };
+
+  it('holds a seat in the family, in words that name it', () => {
+    expect(blockersOf([fableHeld], ON_FABLE, 'openadlc')).toEqual([
+      {
+        row: 'model-limit:acct-1:fable',
+        kind: 'limit',
+        why: 'openadlc-cipher-janedoe thinks with Fable on the Anthropic subscription “Max”, which is at its usage limit',
+        instruction: 'Seats on its other models keep working.',
+      },
+    ]);
+    expect(blockersOf([fableHeld], { ...ON_FABLE, model: 'claude-fable-5-2' }, 'openadlc')).toHaveLength(1);
+  });
+
+  it('does not hold a seat on another family of the same account', () => {
+    expect(blockersOf([fableHeld], ON_OPUS, 'openadlc')).toEqual([]);
+  });
+
+  it('holds every family while the whole account is held', () => {
+    const whole: HealthAnswer = { id: 'model-limit:acct-1', state: 'failing', title: null, detail: null, facts: { accountName: 'the Anthropic subscription “Max”' } };
+    expect(blockersOf([fableHeld, whole], ON_OPUS, 'openadlc').map((blocker) => blocker.row)).toEqual(['model-limit:acct-1']);
+  });
+
+  it('is the family row a held task’s words, and a start it refused, point at', () => {
+    expect(causeOfFailure('held on model account acct-1 for fable: your Fable limit resets Dec 23', { botId: 'bot-security', repoName: 'openadlc' })).toBe(
+      'model-limit:acct-1:fable',
+    );
+    const refused = `openadlc-cipher-janedoe was not started: ${blockersOf([fableHeld], ON_FABLE, 'openadlc')[0]?.why}. It starts once the account works.`;
+    expect(causeOfFailure(refused, { botId: 'bot-security', repoName: 'openadlc', modelAccountId: 'acct-1' })).toBe('model-limit:acct-1:fable');
+  });
+});
+
 describe('a gate that waits on seats that cannot work', () => {
   const blocked = new Map([
     ['openadlc-cipher-janedoe', blockersOf([failing('bot-sign-in:bot-security')], SEAT, 'openadlc')],

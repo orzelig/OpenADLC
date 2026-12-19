@@ -34,7 +34,7 @@ import { Attribution, bodyDigest, postPath, postTarget } from '../attribution.js
 import { asAutomation, automationBotName } from '../automation-bot.js';
 import { reviewRulesOf, reviewerStandings } from '../automation.js';
 import { readReviewSeatSwitches, withoutSwitchedOff } from '../review-seat-switch.js';
-import { defaultModelAccountDeps, listAccountModels, verifyModelAccount } from '../model-accounts.js';
+import { checkAccountModel, defaultModelAccountDeps, listAccountModels, verifyModelAccount } from '../model-accounts.js';
 import type { RepoSetup } from '../repo-setup.js';
 import type { WebhookSetup } from '../webhook-setup.js';
 import { appChecks } from './checks/app.js';
@@ -400,7 +400,20 @@ export function defaultChecks(wiring: HealthWiring): HealthCheck[] {
       rows: async () => (await health.listHealth()).filter((row) => row.checkId === MODEL_LIMIT_CHECK),
       accounts: () => modelAccounts.list(),
       crew: () => bots.listBots(),
-      verify: (account) => verifyModelAccount({ id: account.id, actor: 'health:model-limit' }, modelDeps),
+      // A family's hold is checked with a model of that family, and only the
+      // whole account's with the account's own check (ADR 0115).
+      verify: async (account, family) =>
+        family
+          ? checkAccountModel(
+              {
+                id: account.id,
+                family,
+                seats: (await bots.listBots()).filter((bot) => bot.modelAccountId === account.id),
+                actor: 'health:model-limit',
+              },
+              modelDeps,
+            )
+          : verifyModelAccount({ id: account.id, actor: 'health:model-limit' }, modelDeps),
     }),
     rulesCheck({
       plan: () => wiring.repoSetup.plan(),

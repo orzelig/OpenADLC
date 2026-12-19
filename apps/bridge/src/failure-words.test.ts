@@ -276,4 +276,14 @@ describe('a task held on its model account’s usage limit', () => {
     expect(words.sentence).toBe('Held: its model account is at its spend limit. It starts again by itself once the account works.');
     expect(words.action).toBeNull();
   });
+
+  it('names the family a family hold holds, and what it waits on (ADR 0115)', () => {
+    const words = explainFailure(
+      "held on model account acct-1 for fable: You've hit your org's monthly spend limit · your Fable limit resets Dec 23, 5am (UTC)",
+      { bot: 'the builder', account: { label: 'Anthropic subscription', provider: 'anthropic', kind: 'subscription' } },
+    );
+    expect(words.sentence).toBe(
+      'Held: Fable on the Anthropic subscription is at its spend limit. It starts again by itself once Fable answers on the account.',
+    );
+  });
 });

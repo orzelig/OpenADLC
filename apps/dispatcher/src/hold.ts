@@ -37,15 +37,36 @@ export interface HealthFacts {
 const LIMIT_WORDS: Record<string, string> = { spend: 'spend limit', weekly: 'weekly limit', session: 'usage limit', credit: 'credit limit', quota: 'quota' };
 
 /**
+ * Whether a model is in the family a `model-limit` row holds: its lowercased
+ * id, or its `newest:` alias, contains the family's name. The same rule as
+ * `familyOfModel` in packages/engines/src/model-choice.ts, which the
+ * dispatcher does not depend on: keep the two in step.
+ */
+function inFamily(model: string | null | undefined, family: unknown): boolean {
+  return typeof family === 'string' && family.length > 0 && typeof model === 'string' && model.toLowerCase().includes(family.toLowerCase());
+}
+
+/**
  * Why a builder whose model account is at its usage limit is passed over, or
  * null when it is not: the `model-limit:<accountId>` row the bridge raised
- * when a task on the account ended on the limit (ADR 0096).
+ * when a task on the account ended on the limit (ADR 0096), or the
+ * `model-limit:<accountId>:<family>` row of the family the builder's model is
+ * in (ADR 0115). A builder on another family of the same account goes on: on
+ * 2026-12-18 a Fable limit held the account's Opus seats too.
  */
-export function limitHold(builder: { name: string; modelAccountId?: string | null }, checks: readonly HealthFacts[]): string | null {
+export function limitHold(
+  builder: { name: string; modelAccountId?: string | null; model?: string | null },
+  checks: readonly HealthFacts[],
+): string | null {
   if (!builder.modelAccountId) return null;
-  const row = checks.find((one) => one.id === `model-limit:${builder.modelAccountId}` && one.state === 'failing');
+  const row =
+    checks.find((one) => one.id === `model-limit:${builder.modelAccountId}` && one.state === 'failing') ??
+    checks.find(
+      (one) => one.id.startsWith(`model-limit:${builder.modelAccountId}:`) && one.state === 'failing' && inFamily(builder.model, one.facts.family),
+    );
   if (!row) return null;
-  const account = typeof row.facts.accountName === 'string' ? row.facts.accountName : 'its model account';
+  const account =
+    typeof row.facts.heldName === 'string' ? row.facts.heldName : typeof row.facts.accountName === 'string' ? row.facts.accountName : 'its model account';
   const kind = LIMIT_WORDS[String(row.facts.kind)] ?? 'usage limit';
   const at = typeof row.facts.resetsAt === 'string' ? new Date(row.facts.resetsAt) : null;
   const resets = at && Number.isFinite(at.getTime()) ? ` (it says it resets ${at.toISOString().slice(0, 16).replace('T', ' ')} UTC)` : '';
@@ -56,7 +77,7 @@ export function limitHold(builder: { name: string; modelAccountId?: string | nul
 const RECONNECT = 'reconnect it from Settings → GitHub → Connected accounts';
 
 export function holdFor(
-  builder: { id: string; name: string; modelAccountId?: string | null },
+  builder: { id: string; name: string; modelAccountId?: string | null; model?: string | null },
   repo: string,
   checks: readonly HealthFacts[],
   options: { scripted?: boolean } = {},

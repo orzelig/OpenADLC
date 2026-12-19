@@ -184,6 +184,22 @@ describe('signing a subscription in through hostd', () => {
     expect(JSON.stringify(entry)).not.toContain('Not logged in');
   });
 
+  it('checks with the model a family’s hold names, audits which, and refuses a model that is not an id (ADR 0115)', async () => {
+    const service = logins();
+    server = await start(service);
+
+    await server.call('POST', `/model-accounts/${SEAT}/verify`, PLATFORM, { model: 'claude-fable-5-2' });
+    expect(service.verify).toHaveBeenLastCalledWith(SEAT, { model: 'claude-fable-5-2' });
+    const entry = vi.mocked(audit).mock.calls.filter(([input]) => input.action === 'model_account.checked').at(-1)?.[0];
+    expect(entry?.payload).toMatchObject({ ok: false, model: 'claude-fable-5-2' });
+
+    await server.call('POST', `/model-accounts/${SEAT}/verify`, PLATFORM, {});
+    expect(service.verify).toHaveBeenLastCalledWith(SEAT, {});
+
+    expect((await server.call('POST', `/model-accounts/${SEAT}/verify`, PLATFORM, { model: 42 })).status).toBe(400);
+    expect(service.verify).toHaveBeenCalledTimes(2);
+  });
+
   it('is refused to a caller without the install’s secret', async () => {
     const service = logins();
     server = await start(service);

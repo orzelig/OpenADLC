@@ -1,7 +1,9 @@
 import { ConfigurationError, collaboratorsUrl, sameSigningKey } from '@openadlc/github';
 import { COMMITTING_ROLES, botAtStart, botInWords, holdsCredential, repositoryRoleFor, sameLogin, type Bot, type HealthAction } from '@openadlc/shared';
 import { botSaid } from '../../bot-said.js';
-import { heldAccountOf } from '../../usage-limit.js';
+import { familyOfModel } from '@openadlc/engines';
+import { heldRowOf } from '../../usage-limit.js';
+import { limitRowOf } from './model-limit.js';
 import { alreadyInUse, signingKeyTitle } from '../../signing-keys.js';
 import type { CheckResult, HealthCheck } from '../types.js';
 import { GITHUB_CALLS_AT_ONCE, SLOW_CHECK_MS, mapLimited } from '../limited.js';
@@ -133,7 +135,7 @@ export interface Blocker {
 /** What keeps this seat from working in this repository right now, from what the checks last said. */
 export function blockersOf(
   rows: readonly HealthAnswer[],
-  seat: { id: string; name: string; modelAccountId?: string | null },
+  seat: { id: string; name: string; modelAccountId?: string | null; model?: string | null },
   repoName: string | null,
   options: { scripted?: boolean } = {},
 ): Blocker[] {
@@ -158,13 +160,20 @@ export function blockersOf(
   return blockers;
 }
 
-/** The blocker of a seat whose model account is at its usage limit, or null. */
-export function limitBlocker(rows: readonly HealthAnswer[], seat: { name: string; modelAccountId?: string | null }): Blocker | null {
-  if (!seat.modelAccountId) return null;
-  const row = rows.find((one) => one.id === `model-limit:${seat.modelAccountId}` && one.state === 'failing');
+/**
+ * The blocker of a seat whose model account, or whose model's family on it,
+ * is at its usage limit, or null. A seat on another family of a held family's
+ * account is not blocked (ADR 0115).
+ */
+export function limitBlocker(
+  rows: readonly HealthAnswer[],
+  seat: { name: string; modelAccountId?: string | null; model?: string | null },
+): Blocker | null {
+  const row = limitRowOf(rows, seat.modelAccountId, familyOfModel(seat.model));
   if (!row) return null;
-  const account = typeof row.facts?.accountName === 'string' ? row.facts.accountName : 'its model account';
-  return { row: row.id, kind: 'limit', why: `${seat.name} thinks with ${account}, ${LIMIT_WHY}`, instruction: row.detail ?? row.title ?? '' };
+  const held =
+    typeof row.facts?.heldName === 'string' ? row.facts.heldName : typeof row.facts?.accountName === 'string' ? row.facts.accountName : 'its model account';
+  return { row: row.id, kind: 'limit', why: `${seat.name} thinks with ${held}, ${LIMIT_WHY}`, instruction: row.detail ?? row.title ?? '' };
 }
 
 /** How a `limit` blocker's words end, which `causeOfFailure` reads back. */
@@ -205,13 +214,19 @@ export function causeOfFailure(
 ): string | null {
   const text = reason ?? '';
   // Held on its model account's usage limit: the bridge's own words name the
-  // account it was held on (`heldReason`), which is the row it waits on.
-  const heldOn = heldAccountOf(text);
-  if (heldOn) return `model-limit:${heldOn}`;
-  // Not started because the account was held: the blocker's words, read
-  // whole, since an account's name may have a full stop in it.
-  if (new RegExp(`^\\S+ was not started: \\S+ thinks with .+?, ${LIMIT_WHY}`).test(text)) {
-    return task.modelAccountId ? `model-limit:${task.modelAccountId}` : null;
+  // account it was held on (`heldReason`), and the family when it was one
+  // family's hold, which is the row it waits on.
+  const heldOn = heldRowOf(text);
+  if (heldOn) return heldOn;
+  // Not started because the account, or a family on it, was held: the
+  // blocker's words, read whole, since an account's name may have a full stop
+  // in it. A family's begin "thinks with Fable on the …", the whole account's
+  // "thinks with the …", so the two are not mistaken for each other.
+  const notStarted = new RegExp(`^\\S+ was not started: \\S+ thinks with (?:(\\p{Lu}[\\p{L}\\d]*) on )?.+?, ${LIMIT_WHY}`, 'u').exec(text);
+  if (notStarted) {
+    if (!task.modelAccountId) return null;
+    const family = notStarted[1]?.toLowerCase();
+    return family ? `model-limit:${task.modelAccountId}:${family}` : `model-limit:${task.modelAccountId}`;
   }
   // Work recorded without being started, because a check was failing
   // (`TaskService.open`, `whenBlocked: 'record'`). The words are OpenADLC's own,

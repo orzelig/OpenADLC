@@ -20,6 +20,9 @@ into it ends as (#395).
 
 ## Decision
 
+Amended by 0115: a limit that names a model family is held per family
+(docs/adr/0115-a-usage-limit-that-names-a-model-family-holds-only-that-family.md).
+
 - **The hold is the health row `model-limit:<accountId>` and nothing else.** A
   person chose this on #395 over a table of its own. No table is added.
   - **Opened only by a task's end.** The task state route matches the runner's

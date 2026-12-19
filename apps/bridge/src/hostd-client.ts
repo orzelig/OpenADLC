@@ -492,10 +492,10 @@ export class HostdClient {
   private async account<T>(
     method: 'GET' | 'POST' | 'DELETE',
     path: string,
-    options: { identity?: string; timeoutMs?: number } = {},
+    options: { identity?: string; timeoutMs?: number; body?: Record<string, unknown> } = {},
   ): Promise<T> {
     return this.call(method, path, {
-      ...(method === 'GET' ? {} : { body: {} }),
+      ...(method === 'GET' ? {} : { body: options.body ?? {} }),
       ...(options.identity ? { identity: options.identity } : {}),
       timeoutMs: options.timeoutMs ?? 15_000,
       notAnswering: HOSTD_NOT_ANSWERING_FOR_ACCOUNTS,
@@ -698,10 +698,12 @@ export class HostdClient {
   }
 
   /** Runs the account's CLI with a one-line prompt, as a session on it would. */
-  async verifyAccount(accountId: string, identity: string): Promise<AccountCheck> {
+  async verifyAccount(accountId: string, identity: string, options: { model?: string } = {}): Promise<AccountCheck> {
     return this.account('POST', `/model-accounts/${encodeURIComponent(accountId)}/verify`, {
       identity,
       timeoutMs: VERIFY_TIMEOUT_MS,
+      // A model family's check (ADR 0115); hostd checks the id is the account's provider's.
+      ...(options.model ? { body: { model: options.model } } : {}),
     });
   }
 

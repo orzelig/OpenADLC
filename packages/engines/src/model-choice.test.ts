@@ -3,7 +3,9 @@ import {
   aliasesFor,
   aliasFamily,
   checkModelAssignment,
+  familyOfModel,
   isAlias,
+  limitFamilies,
   ledgerModel,
   ModelAssignmentError,
   modelForSession,
@@ -355,5 +357,38 @@ describe('an undated name for a dated listing', () => {
 
   it('does not take a shorter name for a snapshot of a longer one', () => {
     expect(() => resolveModel('claude-haiku-4', listed)).toThrow(/cannot call claude-haiku-4/);
+  });
+});
+
+/**
+ * A usage limit that names a family holds only the seats in it (ADR 0115):
+ * on 2026-12-18 a Fable limit held an Opus seat on the same account, and a
+ * Haiku answer cleared the Fable hold.
+ */
+describe('the family a usage limit holds', () => {
+  it('is one of several on a provider with several, and none on a provider with one', () => {
+    expect(limitFamilies('anthropic')).toEqual(['fable', 'opus', 'sonnet', 'haiku']);
+    expect(limitFamilies('openai')).toEqual([]);
+    expect(limitFamilies('xai')).toEqual([]);
+  });
+
+  it('is read from an alias or from the family a model id names', () => {
+    expect(familyOfModel('newest:fable', 'anthropic')).toBe('fable');
+    expect(familyOfModel('claude-fable-5-2', 'anthropic')).toBe('fable');
+    expect(familyOfModel('claude-opus-4-1', 'anthropic')).toBe('opus');
+    expect(familyOfModel('claude-haiku-4-5-20251001', 'anthropic')).toBe('haiku');
+  });
+
+  it('is none for a model in no family a limit can name', () => {
+    expect(familyOfModel('gpt-5.1-codex', 'openai')).toBeNull();
+    expect(familyOfModel('newest:codex', 'openai')).toBeNull();
+    expect(familyOfModel('claude-unknown-1', 'anthropic')).toBeNull();
+    expect(familyOfModel(null, 'anthropic')).toBeNull();
+  });
+
+  it('is read without the account from every provider’s families', () => {
+    expect(familyOfModel('claude-fable-5-2')).toBe('fable');
+    expect(familyOfModel('newest:opus')).toBe('opus');
+    expect(familyOfModel('grok-4.7')).toBeNull();
   });
 });

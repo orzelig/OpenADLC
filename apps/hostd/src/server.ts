@@ -528,13 +528,22 @@ export function createHostdServer(input: {
           return send(response, 200, { ok: true });
         }
         if (verifyMatch && method === 'POST') {
-          const check = await input.logins.verify(accountId);
+          // A model, when the bridge checks one model family at its usage
+          // limit (ADR 0115); the service refuses one that is not the
+          // account's provider's before it reaches a command line.
+          const read: unknown = await readBody(request).catch(() => null);
+          const body = read && typeof read === 'object' ? (read as Record<string, unknown>) : {};
+          if (body.model !== undefined && typeof body.model !== 'string') {
+            return send(response, 400, { error: 'a model to check with is a model id' });
+          }
+          const model = typeof body.model === 'string' ? body.model : undefined;
+          const check = await input.logins.verify(accountId, model === undefined ? {} : { model });
           await audit({
             actor: auditActor(caller),
             action: 'model_account.checked',
             target: accountId,
-            // Whether it answered, not what it said.
-            payload: { ...assertion(caller), ok: check.ok },
+            // Whether it answered, and which model was asked, not what it said.
+            payload: { ...assertion(caller), ok: check.ok, ...(model === undefined ? {} : { model }) },
           });
           return send(response, 200, check);
         }

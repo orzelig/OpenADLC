@@ -4127,3 +4127,100 @@ describe('work held on a model account’s usage limit (ADR 0096)', () => {
     expect(retry).toHaveBeenCalledWith('t-a', RECOVERY_ACTOR);
   });
 });
+
+/**
+ * "You've hit your org's monthly spend limit · your Fable limit resets Dec 23"
+ * holds Fable on the account alone (ADR 0115). On 2026-12-18 a Haiku check
+ * cleared it as the account's, and the Fable task started into the same wall.
+ */
+describe('work held on a model family’s usage limit (ADR 0115)', () => {
+  const NOW = new Date('2026-12-18T12:00:00.000Z');
+  const HELD_REASON = "held on model account acct-1 for fable: You've hit your org's monthly spend limit · your Fable limit resets Dec 23";
+  const ROW = 'model-limit:acct-1:fable';
+  const FIXED = { id: ROW, state: 'ok', fixedAt: '2026-12-18T11:00:00.000Z' };
+  const FAILING = { id: ROW, state: 'failing', fixedAt: null };
+
+  function held(id: string, subjectRef: string, overrides: Record<string, unknown> = {}) {
+    return {
+      id,
+      botId: 'bot-cipher',
+      repoId: 'repo-1',
+      kind: 'review',
+      subjectType: 'pr',
+      subjectRef,
+      state: 'held',
+      startedAt: '2026-12-18T10:00:00.000Z',
+      endedAt: '2026-12-18T10:05:00.000Z',
+      createdAt: '2026-12-18T10:00:00.000Z',
+      exitReason: HELD_REASON,
+      autoRetriedAt: null,
+      ...overrides,
+    };
+  }
+
+  function recovering(seat: { modelAccountId?: string; model?: string } = {}) {
+    store.repos = [{ id: 'repo-1', name: 'openadlc-testbed', fullName: 'janedoe/openadlc-testbed' }];
+    store.bots = [{ id: 'bot-cipher', name: 'openadlc-cipher-janedoe', modelAccountId: 'acct-1', model: 'newest:fable', ...seat }];
+    let n = 0;
+    const retry = vi.fn(async (id: string, _actor: string) => {
+      const original = [...store.tasks, ...store.heldOld].find((task) => task.id === id);
+      const started = `retry-${++n}`;
+      store.tasks.push({ ...original, id: started, state: 'running', endedAt: null, exitReason: null, autoRetriedAt: null, createdAt: `2026-12-18T12:00:0${n}.000Z` });
+      return { task: { taskId: started }, bot: 'openadlc-cipher-janedoe' };
+    });
+    const deps = { retry, now: () => NOW };
+    return { retry, fixed: (ids: string[]) => retryAfterRecovery(ids, deps), sweep: () => retryAfterRecovery(null, deps) };
+  }
+
+  it('starts nothing while the family’s row fails', async () => {
+    store.tasks = [held('t-a', 'openadlc-testbed#2')];
+    store.health = [FAILING];
+    const { retry, sweep } = recovering();
+
+    await sweep();
+
+    expect(retry).not.toHaveBeenCalled();
+  });
+
+  it('starts the held work once the family’s row is put right after it ended', async () => {
+    store.tasks = [held('t-a', 'openadlc-testbed#2')];
+    store.health = [FIXED];
+    const { retry, fixed } = recovering();
+
+    const actions = await fixed([ROW]);
+
+    expect(retry).toHaveBeenCalledWith('t-a', RECOVERY_ACTOR);
+    expect(actions).toEqual([`openadlc-testbed#2: openadlc-cipher-janedoe’s review run again, now that ${ROW} passes`]);
+  });
+
+  it('starts it at once when its seat now thinks with another family', async () => {
+    store.tasks = [held('t-a', 'openadlc-testbed#2')];
+    store.health = [FAILING];
+    const { retry, sweep } = recovering({ model: 'claude-opus-4-1' });
+
+    const actions = await sweep();
+
+    expect(retry).toHaveBeenCalledWith('t-a', RECOVERY_ACTOR);
+    expect(actions[0]).toMatch(/thinks with a model that is not at its limit/);
+  });
+
+  it('starts nothing while the whole account is held, the family put right or not', async () => {
+    store.tasks = [held('t-a', 'openadlc-testbed#2')];
+    store.health = [FIXED, { id: 'model-limit:acct-1', state: 'failing', fixedAt: null }];
+    const { retry, fixed } = recovering();
+
+    await fixed([ROW]);
+
+    expect(retry).not.toHaveBeenCalled();
+  });
+
+  it('keeps a reason written before family holds waiting on the whole account’s row', async () => {
+    store.tasks = [held('t-a', 'openadlc-testbed#2', { exitReason: "held on model account acct-1: You've hit your org's monthly spend limit · your Fable limit resets Dec 23" })];
+    store.health = [FAILING, { id: 'model-limit:acct-1', state: 'failing', fixedAt: null }];
+    const { retry, sweep } = recovering();
+
+    await sweep();
+
+    expect(retry).not.toHaveBeenCalled();
+  });
+});

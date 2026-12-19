@@ -156,3 +156,111 @@ describe('the card', () => {
     expect(checkDue({ lastCheckedAt: '2026-11-25T14:07:00.000Z', resetsAt: '2026-11-25T14:05:00.000Z' }, at('2026-11-25T14:08:00.000Z'))).toBe(false);
   });
 });
+
+/**
+ * A limit that names one model family is that family's hold, and only a call
+ * to a model of that family clears it (ADR 0115). On 2026-12-18 a Haiku check
+ * cleared a Fable hold, and the held Fable task started into the same limit
+ * every 20 minutes.
+ */
+describe('a model family’s hold', () => {
+  const FABLE_TEXT = "You've hit your org's monthly spend limit · your Fable limit resets Dec 23, 5am (UTC)";
+  const MAX: ModelAccount = { ...ACCOUNT, label: 'Max' };
+  const FABLE_SEAT = { ...BUILDER, model: 'newest:fable' } as Bot;
+  const OPUS_SEAT = { id: 'bot-opus', name: 'openadlc-lead-janedoe', modelAccountId: 'acct-1', model: 'claude-opus-4-1' } as Bot;
+
+  function familyRow(facts: Record<string, unknown> = {}): HealthRow {
+    const failing = limitFailure(
+      MAX,
+      [FABLE_SEAT],
+      { kind: 'spend', words: FABLE_TEXT, resetsAt: null, url: null, family: 'fable' },
+      { since: SINCE, lastCheckedAt: (facts.lastCheckedAt as string) ?? SINCE },
+    );
+    return {
+      ...row({}),
+      id: 'model-limit:acct-1:fable',
+      subject: failing.subject ?? null,
+      title: failing.title,
+      detail: failing.detail,
+      action: failing.action,
+      facts: { ...failing.facts, ...facts },
+    };
+  }
+
+  function familyReader(rows: HealthRow[], options: { account?: Partial<ModelAccount>; verify?: { ok: boolean; message: string } } = {}) {
+    const verify = vi.fn(async (_account: ModelAccount, _family?: string) => options.verify ?? { ok: false, message: FABLE_TEXT });
+    const subject: ModelLimitReader = {
+      rows: async () => rows,
+      accounts: async () => [{ ...MAX, ...options.account }],
+      crew: async () => [FABLE_SEAT, OPUS_SEAT],
+      verify,
+    };
+    return { subject, verify };
+  }
+
+  it('is a row of its own, whose card names the family and the seats in it alone', () => {
+    const failing = limitFailure(MAX, [FABLE_SEAT], { kind: 'spend', words: FABLE_TEXT, resetsAt: null, url: null, family: 'fable' }, { since: SINCE, lastCheckedAt: SINCE });
+    expect(failing.subject).toBe('acct-1:fable');
+    expect(failing.title).toBe('Fable on the Anthropic subscription “Max” is at its spend limit');
+    expect(failing.detail).toMatch(/^openadlc-atlas-janedoe thinks with it, .* Seats on its other models keep working\./);
+    expect(failing.facts).toMatchObject({ accountId: 'acct-1', family: 'fable', heldName: 'Fable on the Anthropic subscription “Max”', botIds: ['bot-builder'] });
+  });
+
+  it('is cleared when a check of the family answers, and the check asks the family', async () => {
+    const { subject, verify } = familyReader([familyRow()], { verify: { ok: true, message: 'answered: OK' } });
+    const results = await modelLimitCheck(subject).run(at('2026-11-25T14:16:00.000Z'));
+    expect(verify).toHaveBeenCalledTimes(1);
+    expect(verify.mock.calls[0]?.[1]).toBe('fable');
+    expect(results).toEqual([
+      expect.objectContaining({ subject: 'acct-1:fable', ok: true, fixed: 'Fable on the Anthropic subscription “Max” works again' }),
+    ]);
+  });
+
+  it('is never checked with the account’s own small model', async () => {
+    const { subject, verify } = familyReader([familyRow()]);
+    await modelLimitCheck(subject).run(at('2026-11-25T14:16:00.000Z'));
+    expect(verify).toHaveBeenCalledTimes(1);
+    expect(verify.mock.calls.every((call) => call[1] === 'fable')).toBe(true);
+  });
+
+  it('is not cleared by a person’s passing Verify, which makes the family’s check due at once instead', async () => {
+    const verifiedAt = '2026-11-25T14:05:00.000Z';
+    const still = familyReader([familyRow({ lastCheckedAt: '2026-11-25T14:00:00.000Z' })], { account: { verifiedAt, verifyError: null } });
+    const results = await modelLimitCheck(still.subject).run(at('2026-11-25T14:06:00.000Z'));
+    // Due at once, though 15 minutes have not passed, and still held: Fable is still at its limit.
+    expect(still.verify).toHaveBeenCalledWith(expect.objectContaining({ id: 'acct-1' }), 'fable');
+    expect(results).toEqual([expect.objectContaining({ subject: 'acct-1:fable', ok: false, facts: expect.objectContaining({ family: 'fable' }) })]);
+
+    // A Verify from before the family's last check makes nothing due.
+    const old = familyReader([familyRow({ lastCheckedAt: '2026-11-25T14:05:30.000Z' })], { account: { verifiedAt, verifyError: null } });
+    await modelLimitCheck(old.subject).run(at('2026-11-25T14:06:00.000Z'));
+    expect(old.verify).not.toHaveBeenCalled();
+  });
+
+  it('keeps its family when the check answers with a limit that names none', async () => {
+    const { subject } = familyReader([familyRow()], { verify: { ok: false, message: "You've hit your org's monthly spend limit" } });
+    const results = await modelLimitCheck(subject).run(at('2026-11-25T14:16:00.000Z'));
+    expect(results[0]).toMatchObject({ subject: 'acct-1:fable', ok: false, facts: { family: 'fable', botIds: ['bot-builder'] } });
+  });
+
+  it('is forgotten once no seat on the account thinks with the family', async () => {
+    const verify = vi.fn(async () => ({ ok: true, message: 'ok' }));
+    const results = await modelLimitCheck({ rows: async () => [familyRow()], accounts: async () => [MAX], crew: async () => [OPUS_SEAT], verify }).run(
+      at('2026-11-25T14:16:00.000Z'),
+    );
+    expect(results).toEqual([]);
+    expect(verify).not.toHaveBeenCalled();
+  });
+
+  it('is found for a seat in the family, after the whole account’s row', () => {
+    const rows = [
+      { id: 'model-limit:acct-1:fable', state: 'failing' },
+      { id: 'model-limit:acct-2', state: 'failing' },
+      { id: 'model-limit:acct-2:fable', state: 'failing' },
+    ];
+    expect(limitRowOf(rows, 'acct-1', 'fable')?.id).toBe('model-limit:acct-1:fable');
+    expect(limitRowOf(rows, 'acct-1', 'opus')).toBeUndefined();
+    expect(limitRowOf(rows, 'acct-1')).toBeUndefined();
+    expect(limitRowOf(rows, 'acct-2', 'fable')?.id).toBe('model-limit:acct-2');
+  });
+});

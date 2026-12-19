@@ -25,7 +25,7 @@ import {
   type LoginFiles,
 } from '@openadlc/backup';
 import { modelAccounts } from '@openadlc/db';
-import { isModelId, modelListCache, type AvailableModel, type ModelListCache } from '@openadlc/engines';
+import { isModelId, modelListCache, providerOfModel, type AvailableModel, type ModelListCache } from '@openadlc/engines';
 import { modelAccountRef, type SecretStore } from '@openadlc/github';
 import { SECRET_SHAPES, stepNamed, type AccountCheck, type SubscriptionLogin } from '@openadlc/shared';
 import { hostBaseEnv, telemetryEnv } from './drivers/base-env.js';
@@ -1038,19 +1038,37 @@ export class LoginService {
    * credential a session on it would be given, and says whether it answered.
    * One check per account at a time; asked again, this answers with the one
    * already running.
+   *
+   * Given a model, the prompt goes to it: the bridge's check of one model
+   * family at its usage limit (ADR 0115), which a Haiku answer must not
+   * clear. One such check per account and model at a time, and apart from
+   * the account's own: a Fable check asked while a Haiku one runs joined it,
+   * and got Haiku's answer. It waits for a sign-in being adopted, as the
+   * account's own check is answered by that one.
    */
-  verify(accountId: string): Promise<AccountCheck> {
-    const key = accountId.toLowerCase();
+  verify(accountId: string, options: { model?: string } = {}): Promise<AccountCheck> {
+    const id = accountId.toLowerCase();
+    const model = options.model;
+    if (model !== undefined) {
+      const adopting = this.adopting.has(id) ? this.checking.get(id) : undefined;
+      if (adopting) return adopting.catch(() => undefined).then(() => this.verify(accountId, options));
+    }
+    const key = model === undefined ? id : `${id}|${model}`;
     const pending = this.checking.get(key);
     if (pending) return pending;
-    const attempt = this.probe(accountId).finally(() => this.checking.delete(key));
+    const attempt = this.probe(accountId, model).finally(() => this.checking.delete(key));
     this.checking.set(key, attempt);
     return attempt;
   }
 
-  private async probe(accountId: string): Promise<AccountCheck> {
+  private async probe(accountId: string, model?: string): Promise<AccountCheck> {
     const account = await this.known(accountId);
     const checkedAt = (): string => this.now().toISOString();
+    // The model goes on the CLI's command line, so it is checked before it is
+    // used: an id, and one of the account's own provider's.
+    if (model !== undefined && (!isModelId(model) || providerOfModel(model) !== account.provider)) {
+      throw new LoginRefused(400, `${model.slice(0, 80)} is not a model this ${account.provider} account can be checked with`);
+    }
 
     const presented = await this.credentialFor(account);
     if ('refusal' in presented) return { ok: false, message: presented.refusal, checkedAt: checkedAt() };
@@ -1058,8 +1076,11 @@ export class LoginService {
     const limit = this.options.verifyTimeoutMs ?? 120_000;
     const run = await this.runOnce(account, presented, {
       purpose: 'verify',
-      args: (leaderSocket) => probeArgs(account.provider, leaderSocket),
+      args: (leaderSocket) => probeArgs(account.provider, leaderSocket, model ? { model } : {}),
       timeoutMs: limit,
+      // A container of its own: a family's check and the account's own run at
+      // once, and the first thing a run does is remove the one by its name.
+      ...(model ? { name: `openadlc-verify-${account.id.toLowerCase()}-${model.toLowerCase().replace(/[^a-z0-9_.-]/g, '-')}` } : {}),
     });
     if (run.timedOut) {
       return {
