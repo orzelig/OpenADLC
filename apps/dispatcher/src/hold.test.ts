@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { bots } from '@openadlc/db';
+import { bots, settings } from '@openadlc/db';
 import { holdFor, limitHold, type HealthFacts } from './hold.js';
 
 /**
@@ -83,6 +83,30 @@ describe('a builder whose model family is at its usage limit', () => {
     expect(holdFor({ ...BUILDER, modelAccountId: 'acct-shared', model: 'claude-opus-4-1' }, 'openadlc-testbed', [limited('acct-shared')])).toMatch(
       /thinks with the Anthropic subscription “Shared Claude”, which is at its spend limit/,
     );
+  });
+
+  /** Its builds start on the install's fallback family instead (docs/adr/0116). */
+  describe('with a fallback family set', () => {
+    const ON_FABLE = { ...BUILDER, modelAccountId: 'acct-shared', model: 'newest:fable' };
+    const opusHeld: HealthFacts = { ...fableHeld, id: 'model-limit:acct-shared:opus', facts: { ...fableHeld.facts, family: 'opus', heldName: 'Opus on the Anthropic subscription “Max”' } };
+
+    it('is not held back while the fallback is clear', () => {
+      expect(holdFor(ON_FABLE, 'openadlc-testbed', [fableHeld], { fallbacks: { fable: 'opus' } })).toBeNull();
+      expect(limitHold(ON_FABLE, [fableHeld], { fable: 'opus' })).toBeNull();
+    });
+
+    it('is held back on its own family when the fallback is held too, and no third family is tried', () => {
+      expect(limitHold(ON_FABLE, [fableHeld, opusHeld], { fable: 'opus', opus: 'sonnet' })).toMatch(/thinks with Fable on the Anthropic subscription “Max”/);
+    });
+
+    it('is held back while the whole account is, whatever the fallback', () => {
+      expect(limitHold(ON_FABLE, [fableHeld, limited('acct-shared')], { fable: 'opus' })).toMatch(/thinks with the Anthropic subscription “Shared Claude”/);
+    });
+
+    it('is held back as before with none set', () => {
+      expect(limitHold(ON_FABLE, [fableHeld], {})).toMatch(/thinks with Fable on/);
+      expect(limitHold(ON_FABLE, [fableHeld])).toMatch(/thinks with Fable on/);
+    });
   });
 });
 
@@ -245,6 +269,26 @@ describe('the dispatcher, with a builder GitHub would refuse', () => {
       );
       expect(decisions.some((decision) => decision.action === 'leased' && decision.bot === 'openadlc-atlas-janedoe')).toBe(false);
     } finally {
+      vi.mocked(bots.getBotById).mockReset().mockImplementation((async () => ({ id: 'bot-builder', name: 'openadlc-atlas-janedoe', slot: 'builder', role: 'implement', engine: 'claude' })) as never);
+      vi.mocked(bots.listBots).mockReset().mockImplementation((async () => [{ id: 'bot-builder', name: 'openadlc-atlas-janedoe', slot: 'builder', role: 'implement', engine: 'claude' }]) as never);
+    }
+  });
+
+  it('leases to a builder whose held family has a clear fallback, reading the setting once a pass', async () => {
+    const fable = { id: 'bot-builder', name: 'openadlc-atlas-janedoe', slot: 'builder', role: 'implement', engine: 'claude', githubLogin: 'openadlc-atlas-janedoe', modelAccountId: 'acct-shared', model: 'newest:fable' };
+    vi.mocked(bots.getBotById).mockResolvedValue(fable as never);
+    vi.mocked(bots.listBots).mockResolvedValue([fable] as never);
+    world.health = [{ id: 'model-limit:acct-shared:fable', state: 'failing', facts: { family: 'fable', heldName: 'Fable on the Anthropic subscription “Max”', kind: 'spend' } }];
+    try {
+      const held = await run();
+      expect(held).toEqual([expect.objectContaining({ bot: 'openadlc-atlas-janedoe', action: 'skipped', reason: expect.stringMatching(/Fable on the Anthropic subscription/) })]);
+
+      vi.mocked(settings.getSetting).mockClear().mockImplementation((async (key: string) => (key === 'modelFallbacks' ? JSON.stringify({ fable: 'opus' }) : null)) as never);
+      const leased = await run();
+      expect(leased).toEqual([expect.objectContaining({ issue: 1, bot: 'openadlc-atlas-janedoe', action: 'leased' })]);
+      expect(vi.mocked(settings.getSetting).mock.calls.filter(([key]) => key === 'modelFallbacks')).toHaveLength(1);
+    } finally {
+      vi.mocked(settings.getSetting).mockReset().mockImplementation((async () => null) as never);
       vi.mocked(bots.getBotById).mockReset().mockImplementation((async () => ({ id: 'bot-builder', name: 'openadlc-atlas-janedoe', slot: 'builder', role: 'implement', engine: 'claude' })) as never);
       vi.mocked(bots.listBots).mockReset().mockImplementation((async () => [{ id: 'bot-builder', name: 'openadlc-atlas-janedoe', slot: 'builder', role: 'implement', engine: 'claude' }]) as never);
     }

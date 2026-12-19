@@ -16,6 +16,7 @@ import { hasLogin, isAccountId, LoginRefused, type LoginService } from './logins
 import { RenameRefused, renameBotComputer } from './rename.js';
 import { isRefusal, type RegistryCredentials } from './registry.js';
 import { HostFull, type ReviewMode, type TaskRunner } from './task-runner.js';
+import { standInRefusal, type StandIn } from './model-resolution.js';
 import { readEngineCredential } from './session-env.js';
 import { isWorktreeRefusal, readWorktree } from './worktree-files.js';
 import { LocalCiRefused, type LocalCi } from './local-ci.js';
@@ -593,6 +594,8 @@ export function createHostdServer(input: {
 
     if (method === 'POST' && path === '/tasks') {
       const body = await readBody(request);
+      const standIn = await standInOf(body.standIn, async () => (await bots.getBotByName(String(body.bot ?? '')))?.engine ?? null);
+      if (typeof standIn === 'string') return send(response, 400, { error: standIn });
       const started = await runner.start({
         taskId: String(body.taskId ?? body.task_id ?? ''),
         bot: String(body.bot ?? ''),
@@ -620,6 +623,7 @@ export function createHostdServer(input: {
         ...(typeof body.baseRef === 'string' && /^refs\/heads\/[A-Za-z0-9._/-]+$/.test(body.baseRef) && !body.baseRef.includes('..')
           ? { baseRef: body.baseRef }
           : {}),
+        ...(standIn ? { standIn } : {}),
       });
       return send(response, 200, started);
     }
@@ -776,7 +780,19 @@ export function createHostdServer(input: {
       const attachments = Array.isArray(body.attachments) ? (body.attachments as TaskAttachment[]) : undefined;
       const reviewMode = isReviewMode(body.reviewMode) ? body.reviewMode : undefined;
       const reviewLens = isReviewLens(body.reviewLens) ? body.reviewLens : undefined;
-      return send(response, 200, await runner.resume(resumeMatch[1], context, postHeader, attachments, reviewMode, reviewLens));
+      const taskId = resumeMatch[1];
+      const standIn = await standInOf(body.standIn, async () => {
+        const task = await tasks.getTask(taskId);
+        return task ? ((await bots.getBotById(task.botId))?.engine ?? null) : null;
+      });
+      if (typeof standIn === 'string') return send(response, 400, { error: standIn });
+      return send(
+        response,
+        200,
+        standIn
+          ? await runner.resume(taskId, context, postHeader, attachments, reviewMode, reviewLens, standIn)
+          : await runner.resume(taskId, context, postHeader, attachments, reviewMode, reviewLens),
+      );
     }
 
     const cancelMatch = /^\/tasks\/([^/]+)\/cancel$/.exec(path);
@@ -1019,4 +1035,24 @@ function isReviewMode(value: unknown): value is ReviewMode {
  */
 function isReviewLens(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0 && value.length <= 64 && !/[\u0000-\u001f\u007f]/.test(value);
+}
+
+/**
+ * The stand-in a start or resume asks for (docs/adr/0116): null for none,
+ * the stand-in, or why it is refused. A fallback the seat's engine has no
+ * family of is refused here, before anything starts; an older bridge sends
+ * none, and the seat runs its own model.
+ */
+async function standInOf(raw: unknown, engineOf: () => Promise<EngineName | null>): Promise<StandIn | null | string> {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== 'object' || Array.isArray(raw)) return 'standIn must be an object: { family, fallback }';
+  const { family, fallback } = raw as Record<string, unknown>;
+  if (typeof family !== 'string' || typeof fallback !== 'string' || !family || !fallback) {
+    return 'standIn must name the held family and its fallback: { family, fallback }';
+  }
+  const standIn = { family: family.toLowerCase(), fallback: fallback.toLowerCase() };
+  // A bot or task that is not there is the runner's to refuse, in its own words.
+  const engine = await engineOf();
+  if (!engine) return standIn;
+  return standInRefusal(engine, standIn) ?? standIn;
 }

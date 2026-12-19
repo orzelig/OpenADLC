@@ -1,0 +1,15 @@
+-- The model a task's session ran on (#456,
+-- docs/adr/0116-a-held-family-runs-its-seats-on-a-fallback-family.md).
+--
+-- While a model family is at its limit (`model-limit:<accountId>:<family>`,
+-- ADR 0115), a seat in it can start its tasks on an install-set fallback
+-- family on the same account. Its `bots` row is not changed, so the seat's
+-- model no longer says what the task ran on: a Fable seat's task running on
+-- Opus that hits Opus's limit would be read as not the seat's family, and
+-- hold the whole account. hostd writes the model it resolved here as it marks
+-- the task running, beside `model_account_id` (0176), and the hold and the
+-- recovery read the family from it.
+--
+-- Nullable, with nothing back-filled: a task from before has no model, and is
+-- read by its seat's model as before.
+alter table tasks add column if not exists model text;

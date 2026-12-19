@@ -1,5 +1,5 @@
 import { ConfigurationError, collaboratorsUrl, sameSigningKey } from '@openadlc/github';
-import { COMMITTING_ROLES, botAtStart, botInWords, holdsCredential, repositoryRoleFor, sameLogin, type Bot, type HealthAction } from '@openadlc/shared';
+import { COMMITTING_ROLES, failingRows, seatRoute, botAtStart, botInWords, holdsCredential, repositoryRoleFor, sameLogin, type Bot, type HealthAction } from '@openadlc/shared';
 import { botSaid } from '../../bot-said.js';
 import { familyOfModel } from '@openadlc/engines';
 import { heldRowOf } from '../../usage-limit.js';
@@ -137,7 +137,8 @@ export function blockersOf(
   rows: readonly HealthAnswer[],
   seat: { id: string; name: string; modelAccountId?: string | null; model?: string | null },
   repoName: string | null,
-  options: { scripted?: boolean } = {},
+  /** `fallbacks`: the install's held-family fallbacks (`modelFallbacks`, docs/adr/0116). */
+  options: { scripted?: boolean; fallbacks?: Readonly<Record<string, string>> } = {},
 ): Blocker[] {
   const failing = (id: string) => rows.find((row) => row.id === id && row.state === 'failing');
   const said = (row: HealthAnswer) => row.detail ?? row.title ?? '';
@@ -145,7 +146,7 @@ export function blockersOf(
 
   // Read under scripted engines too, as the dispatcher's hold does: the limit
   // is the engine's own output, not something GitHub would refuse.
-  const limit = limitBlocker(rows, seat);
+  const limit = limitBlocker(rows, seat, options.fallbacks);
   if (limit) blockers.push(limit);
   if (options.scripted) return blockers;
 
@@ -163,13 +164,19 @@ export function blockersOf(
 /**
  * The blocker of a seat whose model account, or whose model's family on it,
  * is at its usage limit, or null. A seat on another family of a held family's
- * account is not blocked (ADR 0115).
+ * account is not blocked (ADR 0115), and nor is a seat whose family is held
+ * but whose fallback family is clear: it starts on that (`seatRoute`,
+ * docs/adr/0116).
  */
 export function limitBlocker(
   rows: readonly HealthAnswer[],
   seat: { name: string; modelAccountId?: string | null; model?: string | null },
+  fallbacks: Readonly<Record<string, string>> = {},
 ): Blocker | null {
-  const row = limitRowOf(rows, seat.modelAccountId, familyOfModel(seat.model));
+  const family = familyOfModel(seat.model);
+  const route = seatRoute({ accountId: seat.modelAccountId, family }, failingRows(rows), fallbacks);
+  if (route.run !== 'held') return null;
+  const row = limitRowOf(rows, seat.modelAccountId, family);
   if (!row) return null;
   const held =
     typeof row.facts?.heldName === 'string' ? row.facts.heldName : typeof row.facts?.accountName === 'string' ? row.facts.accountName : 'its model account';

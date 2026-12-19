@@ -1,6 +1,6 @@
-import type { HealthRow } from '@openadlc/db';
+import { settings, type HealthRow } from '@openadlc/db';
 import { familyOfModel } from '@openadlc/engines';
-import type { Bot, HealthAction, ModelAccount } from '@openadlc/shared';
+import { MODEL_FALLBACKS_KEY, failingRows, parseModelFallbacks, seatRoute, type Bot, type HealthAction, type ModelAccount } from '@openadlc/shared';
 import { usageLimit, type UsageLimit } from '../../usage-limit.js';
 import type { CheckResult, HealthCheck } from '../types.js';
 import { ACCOUNTS_STEP, accountInWords, accountTrouble, atStart } from '../words.js';
@@ -45,6 +45,33 @@ export interface ModelLimitReader {
    * model of that family (`checkAccountModel`), and nothing is recorded.
    */
   verify(account: ModelAccount, family?: string): Promise<{ ok: boolean; message: string }>;
+  /**
+   * The install's held-family fallbacks (`modelFallbacks`, docs/adr/0116).
+   * Absent, the setting is read from the store.
+   */
+  fallbacks?(): Promise<Record<string, string>>;
+}
+
+/** How a family row's detail ends while its seats stand in on a fallback, read back to be said afresh. */
+const MEANWHILE = /; [^;]*? runs? on [^;]*? meanwhile\.$/u;
+
+/**
+ * A family hold's card while its seats run on the fallback family: the detail
+ * says so ("…; system-engineer runs on Opus meanwhile."), and it is a warning,
+ * not blocking, since nothing waits on it (docs/adr/0116). With no stand-in,
+ * the words are taken out again and it is blocking. The row stays failing
+ * either way: it still drives the family's check and the recovery.
+ */
+export function withStandIn(
+  result: Extract<CheckResult, { ok: false }>,
+  users: readonly Pick<Bot, 'name'>[],
+  fallback: string | null,
+): Extract<CheckResult, { ok: false }> {
+  const base = (result.detail ?? '').replace(MEANWHILE, '.');
+  if (!fallback) return { ...result, severity: 'blocking', detail: base };
+  const run = users.length === 1 ? 'runs' : 'run';
+  const said = base.endsWith('.') ? base.slice(0, -1) : base;
+  return { ...result, severity: 'warning', detail: `${said}; ${names(users)} ${run} on ${familyInWords(fallback)} meanwhile.` };
 }
 
 /** The facts a `model-limit` row keeps, which the card, the dispatcher and the recovery read. */
@@ -178,9 +205,18 @@ export function modelLimitCheck(reader: ModelLimitReader): HealthCheck {
     // Each verify runs a CLI on hostd; several held accounts take a while.
     timeoutMs: 3 * 60_000,
     async run(now) {
-      const failing = (await reader.rows()).filter((row) => row.checkId === MODEL_LIMIT_CHECK && row.state === 'failing');
+      const all = await reader.rows();
+      const failing = all.filter((row) => row.checkId === MODEL_LIMIT_CHECK && row.state === 'failing');
       if (failing.length === 0) return [];
       const [accounts, crew] = await Promise.all([reader.accounts(), reader.crew()]);
+      // Read only when a family is held: a whole account has no fallback.
+      const anyFamily = failing.some((row) => typeof (row.facts as Partial<LimitFacts>).family === 'string');
+      // A read that fails, however it fails, is no fallback: the card is
+      // said as ADR 0115 says it, and the family's check still runs.
+      const fallbacks: Record<string, string> = anyFamily
+        ? await (async () => (reader.fallbacks ? reader.fallbacks() : parseModelFallbacks(await settings.getSetting(MODEL_FALLBACKS_KEY))))().catch(() => ({}))
+        : {};
+      const isFailing = failingRows(all);
       const results: CheckResult[] = [];
       for (const row of failing) {
         const subject = row.subject ?? '';
@@ -194,6 +230,11 @@ export function modelLimitCheck(reader: ModelLimitReader): HealthCheck {
         // Gone, or nobody thinks with it: it holds nothing up, and the row is forgotten.
         if (!account || users.length === 0) continue;
         const since = typeof facts.since === 'string' ? facts.since : (row.failingSince ?? now.toISOString());
+        // Its seats stand in on the fallback family while it is clear
+        // (`seatRoute`, the rule their starts read): the card says so.
+        const route = family ? seatRoute({ accountId, family }, isFailing, fallbacks) : null;
+        const fallback = route?.run === 'stand-in' ? route.fallback : null;
+        const said = (result: Extract<CheckResult, { ok: false }>) => (family ? withStandIn(result, users, fallback) : result);
         const works = { subject, ok: true as const, fixed: `${atStart(heldInWords(account, family))} works again`, facts: { accountId, family } };
         const verifiedAt = account.verifiedAt && !account.verifyError ? Date.parse(account.verifiedAt) : Number.NaN;
         const verifiedSince = verifiedAt > Date.parse(since);
@@ -219,7 +260,7 @@ export function modelLimitCheck(reader: ModelLimitReader): HealthCheck {
         const lastChecked = typeof facts.lastCheckedAt === 'string' ? Date.parse(facts.lastCheckedAt) : Number.NEGATIVE_INFINITY;
         const verifiedSinceCheck = family !== null && verifiedSince && verifiedAt > lastChecked;
         if (!verifiedSinceCheck && !checkDue(facts, now)) {
-          results.push(standing);
+          results.push(said(standing));
           continue;
         }
 
@@ -231,7 +272,7 @@ export function modelLimitCheck(reader: ModelLimitReader): HealthCheck {
         const limit = usageLimit(answer.message, account.provider, now);
         if (limit) {
           results.push(
-            limitFailure(
+            said(limitFailure(
               account,
               users,
               // The family the row holds, not one read again from the
@@ -239,7 +280,7 @@ export function modelLimitCheck(reader: ModelLimitReader): HealthCheck {
               // message is still Fable's hold.
               { kind: limit.kind, words: limit.words, resetsAt: limit.resetsAt?.toISOString() ?? null, url: limit.url ?? (facts.url ?? null), family },
               { since, lastCheckedAt: now.toISOString() },
-            ),
+            )),
           );
           continue;
         }

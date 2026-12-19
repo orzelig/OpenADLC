@@ -144,6 +144,13 @@ export const SETTING_KEYS = [
   // /v1/people-roles and the prune when `humans` is saved write it. See the
   // bridge's `people-roles-routes.ts`.
   'personRoles',
+  // A held model family's fallback family, as JSON `{[family]: fallback}`
+  // (`fable` → `opus`): while the family's `model-limit` row fails, its seats
+  // start on the fallback's newest model on the same account. Only PUT
+  // /v1/model-fallbacks writes it, after checking each account in use can call
+  // the fallback; PATCH /v1/install refuses it. See the bridge's
+  // `model-accounts.ts` and docs/adr/0116.
+  'modelFallbacks',
   // `notifyTransport` and `personNotify` named ntfy, Slack or a webhook as
   // where notifications went, until ADR 0049 retired them: migration 0165
   // deletes them, the bridge's `PATCH /v1/install` refuses them in words

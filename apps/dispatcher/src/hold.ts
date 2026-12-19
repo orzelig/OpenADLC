@@ -18,7 +18,12 @@
  * And a builder whose model account is at its usage or spend limit is passed
  * over: every build leased to it would end held on the limit (ADR 0096).
  * Seats on other accounts go on as they were.
+ *
+ * A builder whose family is held but whose install-set fallback family is
+ * clear is not passed over: its build starts on the fallback
+ * (`seatRoute`, docs/adr/0116), as the bridge's start does.
  */
+import { failingRows, seatRoute } from '@openadlc/shared';
 
 /** Just the columns of a health row this reads; `HealthRow` from `@openadlc/db` has them. */
 export interface HealthFacts {
@@ -57,13 +62,18 @@ function inFamily(model: string | null | undefined, family: unknown): boolean {
 export function limitHold(
   builder: { name: string; modelAccountId?: string | null; model?: string | null },
   checks: readonly HealthFacts[],
+  fallbacks: Readonly<Record<string, string>> = {},
 ): string | null {
   if (!builder.modelAccountId) return null;
-  const row =
-    checks.find((one) => one.id === `model-limit:${builder.modelAccountId}` && one.state === 'failing') ??
-    checks.find(
-      (one) => one.id.startsWith(`model-limit:${builder.modelAccountId}:`) && one.state === 'failing' && inFamily(builder.model, one.facts.family),
-    );
+  // The builder's family, as far as a hold names it: the failing family row
+  // its model is in. With none failing, its family is not held.
+  const prefix = `model-limit:${builder.modelAccountId}:`;
+  const ownRow = checks.find((one) => one.id.startsWith(prefix) && one.state === 'failing' && inFamily(builder.model, one.facts.family));
+  const family = ownRow ? ownRow.id.slice(prefix.length) : null;
+  const route = seatRoute({ accountId: builder.modelAccountId, family }, failingRows(checks), fallbacks);
+  // Its own model, or standing in on a clear fallback: nothing holds it.
+  if (route.run !== 'held') return null;
+  const row = checks.find((one) => one.id === route.row && one.state === 'failing');
   if (!row) return null;
   const account =
     typeof row.facts.heldName === 'string' ? row.facts.heldName : typeof row.facts.accountName === 'string' ? row.facts.accountName : 'its model account';
@@ -80,12 +90,13 @@ export function holdFor(
   builder: { id: string; name: string; modelAccountId?: string | null; model?: string | null },
   repo: string,
   checks: readonly HealthFacts[],
-  options: { scripted?: boolean } = {},
+  /** `fallbacks`: the install's held-family fallbacks (`modelFallbacks`, docs/adr/0116). */
+  options: { scripted?: boolean; fallbacks?: Readonly<Record<string, string>> } = {},
 ): string | null {
   // Before the scripted return: the limit comes from the engine's own output,
   // not from GitHub, and a build leased to a seat on a held account only ends
   // held again.
-  const limited = limitHold(builder, checks);
+  const limited = limitHold(builder, checks, options.fallbacks);
   if (limited) return limited;
   // Scripted engines fabricate the work and push nothing to GitHub, so what
   // GitHub would refuse decides nothing — and the integration suites, which

@@ -22,6 +22,11 @@ On 2026-12-18 a Fable seat ended on "You've hit your org's monthly spend limit
 
 Amends 0096.
 
+Amended by 0116: the family a task's limit holds is read from the model the
+task ran on (`tasks.model`), not its seat's, since a seat may stand in on a
+fallback family
+(docs/adr/0116-a-held-family-runs-its-seats-on-a-fallback-family.md).
+
 - **A limit that names one family is held per family, on the row
   `model-limit:<accountId>:<family>`.**
   - `usageLimit` reads the family from the limit's words: a family in

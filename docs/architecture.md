@@ -764,6 +764,11 @@ asks you on the card, and the work waits for your answer. In detail:
    model is in that family, and only a check calling a model of that family
    clears it
    (docs/adr/0115-a-usage-limit-that-names-a-model-family-holds-only-that-family.md).
+   Where the install names a fallback family for it (`modelFallbacks`) and
+   that family is clear, those builders are not passed over: their tasks start
+   on the fallback's newest model on the same account, recorded as
+   `tasks.model`, and their assignment is unchanged
+   (docs/adr/0116-a-held-family-runs-its-seats-on-a-fallback-family.md).
    Otherwise the dispatcher **leases** the
    issue to that builder — the issue, the bot, the declared paths, an expiry —
    and the bridge opens an `implement` task. hostd clones the repository's

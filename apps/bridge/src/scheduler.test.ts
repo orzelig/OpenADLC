@@ -4223,4 +4223,84 @@ describe('work held on a model family’s usage limit (ADR 0115)', () => {
 
     expect(retry).not.toHaveBeenCalled();
   });
+
+  /** A held family's seats start on the install's fallback family (docs/adr/0116). */
+  describe('with a fallback family set', () => {
+    const OPUS_FAILING = { id: 'model-limit:acct-1:opus', state: 'failing', fixedAt: null };
+
+    async function withFallbacks(map: Record<string, string>, body: () => Promise<void>) {
+      const { settings } = await import('@openadlc/db');
+      const before = vi.mocked(settings.getSetting).getMockImplementation();
+      vi.mocked(settings.getSetting).mockImplementation((async (key: string) => (key === 'modelFallbacks' ? JSON.stringify(map) : (before?.(key as never) ?? null))) as never);
+      try {
+        await body();
+      } finally {
+        vi.mocked(settings.getSetting).mockImplementation(before as never);
+      }
+    }
+
+    it('starts work held on its family on the next sweep, once a fallback is set and clear', async () => {
+      store.tasks = [held('t-a', 'openadlc-testbed#2')];
+      store.health = [FAILING];
+      const { retry, sweep } = recovering();
+
+      await withFallbacks({ fable: 'opus' }, async () => {
+        const actions = await sweep();
+        expect(retry).toHaveBeenCalledWith('t-a', RECOVERY_ACTOR);
+        expect(actions).toEqual(['openadlc-testbed#2: openadlc-cipher-janedoe’s review run again on its fallback model family, while its own is at its limit']);
+      });
+    });
+
+    it('starts nothing while the fallback is held too, and never tries a third family', async () => {
+      store.tasks = [held('t-a', 'openadlc-testbed#2')];
+      store.health = [FAILING, OPUS_FAILING];
+      const { retry, sweep } = recovering();
+
+      await withFallbacks({ fable: 'opus', opus: 'sonnet' }, async () => {
+        await sweep();
+        expect(retry).not.toHaveBeenCalled();
+      });
+    });
+
+    it('keeps a stand-in held on its fallback’s limit waiting while both fail, and starts it on whichever comes back first', async () => {
+      const OPUS_REASON = "held on model account acct-1 for opus: You've hit your org's monthly spend limit · your Opus limit resets Dec 23";
+      store.tasks = [held('t-a', 'openadlc-testbed#2', { exitReason: OPUS_REASON })];
+      store.health = [FAILING, OPUS_FAILING];
+      const { retry, sweep } = recovering();
+
+      await withFallbacks({ fable: 'opus' }, async () => {
+        await sweep();
+        expect(retry).not.toHaveBeenCalled();
+
+        // Fable back first: the seat's own family, not the one it was held on.
+        store.health = [{ ...FIXED }, OPUS_FAILING];
+        await sweep();
+        expect(retry).toHaveBeenCalledTimes(1);
+      });
+    });
+
+    it('starts a stand-in held on Opus on Opus again once Opus is back while Fable is still held', async () => {
+      const OPUS_REASON = "held on model account acct-1 for opus: You've hit your org's monthly spend limit · your Opus limit resets Dec 23";
+      store.tasks = [held('t-a', 'openadlc-testbed#2', { exitReason: OPUS_REASON })];
+      store.health = [FAILING, { id: 'model-limit:acct-1:opus', state: 'ok', fixedAt: '2026-12-18T11:30:00.000Z' }];
+      const { retry, sweep } = recovering();
+
+      await withFallbacks({ fable: 'opus' }, async () => {
+        const actions = await sweep();
+        expect(retry).toHaveBeenCalledWith('t-a', RECOVERY_ACTOR);
+        expect(actions[0]).toMatch(/on its fallback model family/);
+      });
+    });
+
+    it('starts nothing while the whole account is held, whatever the fallback', async () => {
+      store.tasks = [held('t-a', 'openadlc-testbed#2')];
+      store.health = [FAILING, { id: 'model-limit:acct-1', state: 'failing', fixedAt: null }];
+      const { retry, sweep } = recovering();
+
+      await withFallbacks({ fable: 'opus' }, async () => {
+        await sweep();
+        expect(retry).not.toHaveBeenCalled();
+      });
+    });
+  });
 });

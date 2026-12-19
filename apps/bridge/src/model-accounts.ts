@@ -1,5 +1,7 @@
-import { audit, modelAccounts, type ModelAccount } from '@openadlc/db';
+import { audit, bots, modelAccounts, settings, type ModelAccount } from '@openadlc/db';
 import {
+  ALIAS_FAMILIES,
+  MODEL_ALIAS_PREFIX,
   ProviderKeyRejected,
   aliasFamily,
   aliasesFor,
@@ -17,7 +19,7 @@ import {
   type ModelProvider,
 } from '@openadlc/engines';
 import { getSecretStore, modelAccountRef, type SecretStore } from '@openadlc/github';
-import type { AccountCheck, SubscriptionLogin } from '@openadlc/shared';
+import { MODEL_FALLBACKS_KEY, parseModelFallbacks, type AccountCheck, type Bot, type EngineName, type SubscriptionLogin } from '@openadlc/shared';
 import type { CliModel } from './hostd-client.js';
 import type { Router } from './router.js';
 
@@ -67,7 +69,26 @@ export interface ModelAccountDeps {
    * pressed Verify sees the card go, and the held work start, in seconds.
    */
   verified?: () => void;
+  /**
+   * The held-family fallbacks' setting and the crew it is checked against
+   * (`saveModelFallbacks`, docs/adr/0116). Absent, the store's.
+   */
+  fallbackStore?: ModelFallbackStore;
 }
+
+/** Where `modelFallbacks` is read and written, and who thinks with which account now. */
+export interface ModelFallbackStore {
+  read: () => Promise<string | null>;
+  /** An empty value clears it. */
+  write: (value: string, actor: string) => Promise<void>;
+  crew: () => Promise<Pick<Bot, 'name' | 'model' | 'modelAccountId'>[]>;
+}
+
+const STORED_FALLBACKS: ModelFallbackStore = {
+  read: () => settings.getSetting(MODEL_FALLBACKS_KEY),
+  write: (value, actor) => settings.setSetting(MODEL_FALLBACKS_KEY, value, actor),
+  crew: () => bots.listBots(),
+};
 
 /** What the bridge asks hostd about an account. `HostdClient` is one. */
 export interface ModelAccountLogins {
@@ -530,7 +551,128 @@ export async function listAccountModels(id: string, deps: ModelAccountDeps): Pro
   };
 }
 
+/** The engine whose `newest:` families include this one, or null for a family no engine floats. */
+function engineOfFamily(family: string): EngineName | null {
+  for (const [engine, families] of Object.entries(ALIAS_FAMILIES) as [EngineName, string[] | undefined][]) {
+    if (families?.includes(family)) return engine;
+  }
+  return null;
+}
+
+function familyInWords(family: string): string {
+  return family.charAt(0).toUpperCase() + family.slice(1);
+}
+
+/** What `GET` and `PUT /v1/model-fallbacks` answer: the saved map, as the starts read it. */
+export interface ModelFallbacks {
+  fallbacks: Record<string, string>;
+}
+
+export async function readModelFallbacks(deps: ModelAccountDeps): Promise<ModelFallbacks> {
+  return { fallbacks: parseModelFallbacks(await (deps.fallbackStore ?? STORED_FALLBACKS).read()) };
+}
+
+/**
+ * Saves the held-family fallbacks: while a family's `model-limit` row fails,
+ * its seats start on the newest model of its fallback family on their own
+ * account (docs/adr/0116-a-held-family-runs-its-seats-on-a-fallback-family.md).
+ *
+ * Refused, with nothing saved: a family no engine floats; a pair from two
+ * engines, or from an engine with one family (codex and grok hold the whole
+ * account, so there is nothing to stand in on); a family mapped to itself;
+ * and a fallback an account cannot call where a seat in the family thinks
+ * with that account now. A seat would otherwise wait on a fallback its
+ * account cannot reach, or, worse, start on a quieter model than anyone set.
+ * An account whose list cannot be had is a refusal too, not a pass. An empty
+ * object clears the setting.
+ */
+export async function saveModelFallbacks(input: { fallbacks: unknown; actor: string }, deps: ModelAccountDeps): Promise<ModelFallbacks> {
+  const store = deps.fallbackStore ?? STORED_FALLBACKS;
+  const raw = input.fallbacks;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new ModelAccountRequestError(400, 'send the fallbacks as an object of family to family: { "fable": "opus" }');
+  }
+  const wanted: Record<string, string> = {};
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof value !== 'string') throw new ModelAccountRequestError(400, `the fallback for ${key} must be a family's name`);
+    const family = key.trim().toLowerCase();
+    const fallback = value.trim().toLowerCase();
+    const engine = engineOfFamily(family);
+    const fallbackEngine = engineOfFamily(fallback);
+    const known = Object.values(ALIAS_FAMILIES).flat().join(', ');
+    if (!engine) throw new ModelAccountRequestError(400, `${key} is not a model family OpenADLC knows (${known})`);
+    if (!fallbackEngine) throw new ModelAccountRequestError(400, `${value} is not a model family OpenADLC knows (${known})`);
+    if (family === fallback) throw new ModelAccountRequestError(400, `${family} cannot be its own fallback`);
+    if (engine !== fallbackEngine) {
+      throw new ModelAccountRequestError(400, `${family} and ${fallback} are run by different engines (${engine}, ${fallbackEngine}); a fallback runs on the seat's own account`);
+    }
+    if ((ALIAS_FAMILIES[engine] ?? []).length < 2) {
+      throw new ModelAccountRequestError(400, `${engine} has one model family, whose limit holds the whole account, so it has nothing to fall back on`);
+    }
+    wanted[family] = fallback;
+  }
+
+  // Each account a seat in a family thinks with now has to list its fallback.
+  const crew = await store.crew();
+  const accounts = new Map<string, Promise<ModelAccount | null>>();
+  const accountOf = (id: string) => {
+    let found = accounts.get(id);
+    if (!found) accounts.set(id, (found = deps.accounts.get(id)));
+    return found;
+  };
+  const listings = new Map<string, Promise<AccountModels>>();
+  for (const [family, fallback] of Object.entries(wanted)) {
+    const byAccount = new Map<string, string[]>();
+    for (const seat of crew) {
+      if (!seat.modelAccountId) continue;
+      const account = await accountOf(seat.modelAccountId);
+      if (!account || familyOfModel(seat.model, account.provider) !== family) continue;
+      byAccount.set(account.id, [...(byAccount.get(account.id) ?? []), seat.name]);
+    }
+    for (const [accountId, seats] of byAccount) {
+      const account = (await accountOf(accountId))!;
+      const named = `${PROVIDER_NAME[account.provider]} ${account.kind === 'subscription' ? 'subscription' : 'account'} “${account.label}”`;
+      let listed = listings.get(accountId);
+      if (!listed) listings.set(accountId, (listed = listAccountModels(accountId, deps)));
+      let models: AccountModels;
+      try {
+        models = await listed;
+      } catch (error) {
+        const why = error instanceof Error ? error.message : String(error);
+        const status = error instanceof ModelAccountRequestError ? error.status : 502;
+        throw new ModelAccountRequestError(status, `could not check that the ${named} can call ${familyInWords(fallback)}, which ${seats.join(', ')} would fall back on: ${why}`);
+      }
+      if (!models.aliases.includes(`${MODEL_ALIAS_PREFIX}${fallback}`)) {
+        throw new ModelAccountRequestError(
+          400,
+          `the ${named} has no ${familyInWords(fallback)} model, and ${seats.join(', ')} think${seats.length === 1 ? 's' : ''} with it in ${familyInWords(family)}: ` +
+            `it lists ${models.aliases.length > 0 ? models.aliases.join(', ') : 'no newest: family'}`,
+        );
+      }
+    }
+  }
+
+  const before = parseModelFallbacks(await store.read());
+  await store.write(Object.keys(wanted).length > 0 ? JSON.stringify(wanted) : '', input.actor);
+  await deps.recordAudit({
+    actor: input.actor,
+    action: 'settings.model_fallbacks_set',
+    target: MODEL_FALLBACKS_KEY,
+    payload: { before, after: wanted },
+  });
+  // The cards and the blocked seats read it: ask the checks again.
+  deps.changed?.();
+  return { fallbacks: wanted };
+}
+
 export function registerModelAccountRoutes(router: Router, deps: ModelAccountDeps = defaultModelAccountDeps()): void {
+  // A held family's fallback (docs/adr/0116); an admin's (roles.ts).
+  router.get('/v1/model-fallbacks', async () => readModelFallbacks(deps));
+  router.add('PUT', '/v1/model-fallbacks', async ({ body, identity }) => {
+    const input = await body<{ fallbacks?: unknown }>();
+    return saveModelFallbacks({ fallbacks: input.fallbacks, actor: identity }, deps);
+  });
+
   router.get('/v1/model-accounts', async () => {
     const accounts = await deps.accounts.list();
     return { accounts };

@@ -41,3 +41,4 @@ export * from './release-manifest.js';
 export * from './release-version.js';
 export * from './ci-workflow.js';
 export * from './routines.js';
+export * from './model-fallbacks.js';

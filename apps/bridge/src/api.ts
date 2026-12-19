@@ -3760,6 +3760,11 @@ export function registerConsoleApi(router: Router, deps: ApiDeps): () => void {
       if (key === 'reviewSeatsOff') {
         throw new HttpFailure(400, 'switch a review seat with PATCH /v1/review-seats/<seat>, which checks the seat and is audited');
       }
+      // Written here it would skip the check that each account a seat in the
+      // family thinks with can call its fallback, and the audit (docs/adr/0116).
+      if (key === 'modelFallbacks') {
+        throw new HttpFailure(400, 'set fallbacks with PUT /v1/model-fallbacks, which checks each account can call them');
+      }
       if (key === 'heldItems') throw new HttpFailure(400, 'hold and release a work item with POST /v1/items/<subject>/pause and /v1/items/<subject>/resume, which are audited');
       if (key === 'notifyKinds') throw new HttpFailure(400, 'notifyKinds is written by PUT /v1/settings/notifications, which checks each kind');
       if (key === 'unownedIssues') throw new HttpFailure(400, 'unownedIssues is kept by the intake sweep; answer each issue with POST /v1/repos/<repo>/unowned/intake, /ignore or /close');

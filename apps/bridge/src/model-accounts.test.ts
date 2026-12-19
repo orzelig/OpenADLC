@@ -8,9 +8,11 @@ import {
   addModelAccount,
   checkAccountModel,
   listAccountModels,
+  readModelFallbacks,
   registerModelAccountRoutes,
   removeModelAccount,
   replaceModelAccountKey,
+  saveModelFallbacks,
   type ModelAccountDeps,
   type ModelAccountLogins,
 } from './model-accounts.js';
@@ -847,5 +849,113 @@ describe('checking one model family on an account', () => {
     expect(check.ok).toBe(false);
     expect(check.message).toMatch(/could not choose a model/);
     expect(logins.verifyAccount).not.toHaveBeenCalled();
+  });
+});
+
+/** A held family's fallback family, set only through its route (docs/adr/0116). */
+describe('the held-family fallbacks', () => {
+  const MAX_ID = '6ba7b811-9dad-11d1-80b4-00c04fd430c8';
+  const MAX = account({ id: MAX_ID, kind: 'key', label: 'Max' });
+  const FABLE_SEAT = { name: 'system-engineer', model: 'newest:fable', modelAccountId: MAX_ID };
+  const ALL = [
+    { id: 'claude-fable-5-2', createdAt: '2026-05-01T00:00:00Z' },
+    { id: 'claude-opus-5-5', createdAt: '2026-04-01T00:00:00Z' },
+  ];
+
+  function fallbackDeps(options: { crew?: { name: string; model: string; modelAccountId: string | null }[]; listed?: () => Promise<{ id: string; createdAt: string }[]>; saved?: string | null } = {}) {
+    const store = {
+      value: options.saved ?? null,
+      read: vi.fn(async () => store.value),
+      write: vi.fn(async (value: string) => void (store.value = value || null)),
+      crew: vi.fn(async () => options.crew ?? [FABLE_SEAT]),
+    };
+    const secrets = memory();
+    void secrets.set(modelAccountRef(MAX_ID), 'sk-ant-max');
+    const used = deps({ listModels: vi.fn(options.listed ?? (async () => ALL)), accounts: { get: vi.fn(async (id: string) => (id === MAX_ID ? MAX : null)) } }, secrets);
+    const withStore: ModelAccountDeps = { ...used, fallbackStore: store };
+    return { used: withStore, store };
+  }
+
+  it('saves a fallback each account in use can call, and audits who set it with the old and new maps', async () => {
+    const { used, store } = fallbackDeps({ saved: JSON.stringify({ opus: 'sonnet' }) });
+
+    const saved = await saveModelFallbacks({ fallbacks: { Fable: 'opus' }, actor: 'jane@example.com' }, used);
+
+    expect(saved).toEqual({ fallbacks: { fable: 'opus' } });
+    expect(store.write).toHaveBeenCalledWith(JSON.stringify({ fable: 'opus' }), 'jane@example.com');
+    expect(used.recordAudit).toHaveBeenCalledWith({
+      actor: 'jane@example.com',
+      action: 'settings.model_fallbacks_set',
+      target: 'modelFallbacks',
+      payload: { before: { opus: 'sonnet' }, after: { fable: 'opus' } },
+    });
+    expect(await readModelFallbacks(used)).toEqual({ fallbacks: { fable: 'opus' } });
+  });
+
+  it('clears the setting with an empty object', async () => {
+    const { used, store } = fallbackDeps({ saved: JSON.stringify({ fable: 'opus' }) });
+    await saveModelFallbacks({ fallbacks: {}, actor: 'jane@example.com' }, used);
+    expect(store.write).toHaveBeenCalledWith('', 'jane@example.com');
+    expect(await readModelFallbacks(used)).toEqual({ fallbacks: {} });
+  });
+
+  it.each([
+    [{ fable: 'codex' }, /run by different engines/],
+    [{ fable: 'fable' }, /cannot be its own fallback/],
+    [{ fable: 'nope' }, /nope is not a model family/],
+    [{ codex: 'grok' }, /run by different engines/],
+    [['opus'], /an object of family to family/],
+  ])('refuses %j and saves nothing', async (fallbacks, why) => {
+    const { used, store } = fallbackDeps();
+    await expect(saveModelFallbacks({ fallbacks, actor: 'jane@example.com' }, used)).rejects.toMatchObject({ status: 400, message: expect.stringMatching(why) });
+    expect(store.write).not.toHaveBeenCalled();
+    expect(used.recordAudit).not.toHaveBeenCalled();
+  });
+
+  it('refuses a fallback an account a Fable seat thinks with cannot call, naming the account and what it lists', async () => {
+    const { used, store } = fallbackDeps({ listed: async () => [{ id: 'claude-fable-5-2', createdAt: '2026-05-01T00:00:00Z' }] });
+    await expect(saveModelFallbacks({ fallbacks: { fable: 'opus' }, actor: 'jane@example.com' }, used)).rejects.toMatchObject({
+      status: 400,
+      message: expect.stringMatching(/the Anthropic account “Max” has no Opus model, and system-engineer thinks with it in Fable: it lists newest:fable/),
+    });
+    expect(store.write).not.toHaveBeenCalled();
+  });
+
+  it('refuses when an account in use cannot list its models, rather than passing it', async () => {
+    const { used, store } = fallbackDeps({
+      listed: async () => {
+        throw new Error('Anthropic answered 503');
+      },
+    });
+    await expect(saveModelFallbacks({ fallbacks: { fable: 'opus' }, actor: 'jane@example.com' }, used)).rejects.toMatchObject({
+      status: 502,
+      message: expect.stringMatching(/could not check that the Anthropic account “Max” can call Opus/),
+    });
+    expect(store.write).not.toHaveBeenCalled();
+  });
+
+  it('asks no account that no seat in the family thinks with', async () => {
+    const { used } = fallbackDeps({ crew: [{ name: 'reviewer', model: 'newest:opus', modelAccountId: MAX_ID }] });
+    await saveModelFallbacks({ fallbacks: { fable: 'opus' }, actor: 'jane@example.com' }, used);
+    expect(used.listModels).not.toHaveBeenCalled();
+  });
+
+  it('is read and written over HTTP', async () => {
+    const { used } = fallbackDeps();
+    const router = new Router();
+    registerModelAccountRoutes(router, used);
+    const server = createServer((request, response) => void router.handle(request, response));
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    try {
+      const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+      const put = await fetch(`${base}/v1/model-fallbacks`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ fallbacks: { fable: 'opus' } }) });
+      expect(put.status).toBe(200);
+      const refused = await fetch(`${base}/v1/model-fallbacks`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ fallbacks: { fable: 'codex' } }) });
+      expect(refused.status).toBe(400);
+      const got = await fetch(`${base}/v1/model-fallbacks`);
+      expect(await got.json()).toEqual({ fallbacks: { fable: 'opus' } });
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });

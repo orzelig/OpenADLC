@@ -735,6 +735,51 @@ repository's checkout, and nothing it carries changes what a task is charged.
 The bridge refuses a usage report whose tokens or cost are negative or not a
 number.
 
+### A held model family's fallback
+
+When a usage limit holds one model family on an account (ADR 0115), its seats
+wait by default. You can name a fallback family for it instead. The setting is
+kept in the install's database as `modelFallbacks`, a JSON object that maps a
+family to a family, for example `{ "fable": "opus" }`. While the Fable row
+`model-limit:<account>:fable` fails and the Opus row is clear, a task for a
+Fable seat starts on the newest Opus model on the seat's own account.
+
+- **The seat is never changed.** Its row in `GET /v1/bots` keeps its model.
+  Only the model the task starts with differs. Once the family's check passes,
+  the next start or resume runs the seat's own model again. A running session
+  keeps the model it started on.
+- **No chaining.** When the fallback family is held too, or the whole account
+  is held, the seat waits. A fallback's own fallback is never read.
+- **What a task ran on.** The model is recorded on the task (`tasks.model`).
+  A limit the task then runs into holds that model's family. The ledger and
+  the caps price the run as the model it ran on. The start is audited as
+  `task.model_stand_in`, with the model, the family it stands in for, the
+  fallback and the account.
+- **What the card says.** The family's `model-limit` card adds, for example,
+  "; system-engineer runs on Opus meanwhile". It is a warning, not blocking,
+  while every seat it names stands in.
+
+Read it with `GET /v1/model-fallbacks` and set it with
+`PUT /v1/model-fallbacks` and `{ "fallbacks": { "fable": "opus" } }`. Both are
+an admin's. An empty object clears it. A PUT is audited as
+`settings.model_fallbacks_set`, with the map before and after. It is refused
+with 400, and nothing is saved, for any of these:
+
+- a family no engine floats as `newest:<family>`;
+- a pair from two engines;
+- a pair on an engine with one family (Codex, Grok), whose limit always holds
+  the whole account;
+- a family mapped to itself;
+- a fallback that an account does not list, where a seat in the family thinks
+  with that account now. The refusal names the account and what it lists, and
+  an account whose list cannot be read is refused too.
+
+`PATCH /v1/install` will not write the key, so the checks above cannot be
+skipped. An account that loses the fallback family after it was saved fails the
+task with `ModelUnavailable`, naming the fallback and the account. No other
+model runs in its place
+([ADR 0116](adr/0116-a-held-family-runs-its-seats-on-a-fallback-family.md)).
+
 ### labels.json — the labels every repository gets
 
 A list of `{ name, color, description }`: the labels the pipeline reads and

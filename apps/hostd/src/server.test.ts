@@ -594,6 +594,51 @@ describe('a review task’s part and lens, from the bridge', () => {
   });
 });
 
+describe('a seat standing in on its fallback family, from the bridge (docs/adr/0116)', () => {
+  function standing() {
+    return {
+      activeTaskIds: () => [],
+      sessionOf: () => null,
+      start: vi.fn(async (_input: object) => ({ taskId: 'task-1', session: 'atlas/implement-task1', worktree: '/work', branch: null, model: 'claude-opus-5-5' })),
+      resume: vi.fn(async () => ({ taskId: 'task-1', session: 'atlas/implement-task1', worktree: '/work', branch: null, model: 'claude-opus-5-5' })),
+    };
+  }
+  const START = { taskId: 'task-1', bot: 'atlas', kind: 'implement', subjectRef: 'widgets#7', skill: 'implement' };
+
+  it('reaches the runner on a start and on a resume, and answers with the model it started on', async () => {
+    const runner = standing();
+    server = await start(undefined, { runner });
+    const standIn = { family: 'fable', fallback: 'opus' };
+
+    const started = await server.call('POST', '/tasks', PLATFORM, { ...START, standIn });
+    expect(started.status).toBe(200);
+    expect(started.body.model).toBe('claude-opus-5-5');
+    expect(runner.start).toHaveBeenCalledWith(expect.objectContaining({ standIn }));
+
+    expect((await server.call('POST', '/tasks/task-1/resume', PLATFORM, { context: [], standIn })).status).toBe(200);
+    expect(runner.resume).toHaveBeenCalledWith('task-1', [], undefined, undefined, undefined, undefined, standIn);
+  });
+
+  it('starts the seat on its own model when the bridge sends none, as an older bridge does', async () => {
+    const runner = standing();
+    server = await start(undefined, { runner });
+
+    await server.call('POST', '/tasks', PLATFORM, START);
+    expect(runner.start.mock.calls[0]?.[0]).not.toHaveProperty('standIn');
+  });
+
+  it('refuses a fallback the seat’s engine has no family of, and starts nothing', async () => {
+    const runner = standing();
+    server = await start(undefined, { runner });
+
+    const refused = await server.call('POST', '/tasks', PLATFORM, { ...START, standIn: { family: 'fable', fallback: 'codex' } });
+    expect(refused.status).toBe(400);
+    expect(String(refused.body.error)).toMatch(/codex is not a model family claude runs/);
+    expect((await server.call('POST', '/tasks', PLATFORM, { ...START, standIn: 'opus' })).status).toBe(400);
+    expect(runner.start).not.toHaveBeenCalled();
+  });
+});
+
 describe('a host check, through hostd', () => {
   const HEAD = 'c'.repeat(40);
   const START = { runId: 'run-1', repo: 'acme/mac-app', pr: 7, head: HEAD, command: 'make host-ci', timeoutMinutes: 90, bot: 'atlas' };

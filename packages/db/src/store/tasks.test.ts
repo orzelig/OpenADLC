@@ -530,6 +530,26 @@ describe('moving a task from one state to another', () => {
     expect((await updateTaskState('task-1', 'running'))?.modelAccountId).toBeNull();
   });
 
+  it('records the model its session started on as it enters running, and keeps it across the runner’s own running', async () => {
+    vi.mocked(queryOne).mockResolvedValueOnce({ ...ROW, state: 'running', model: 'claude-opus-5-5' });
+
+    const task = await updateTaskState('task-1', 'running', { model: 'claude-opus-5-5' });
+
+    const [sql, params] = vi.mocked(queryOne).mock.calls.at(-1) ?? [];
+    const flat = String(sql).replace(/\s+/g, ' ');
+    // Only on the way in: running → running leaves what the start wrote.
+    expect(flat).toContain("model = case when $2 = 'running' and state <> 'running' then $11 else model end");
+    expect(flat).toContain('model_account_id, model');
+    expect(params?.[10]).toBe('claude-opus-5-5');
+    expect(task?.model).toBe('claude-opus-5-5');
+
+    // A row from before migration 0178 has none, and reads as null.
+    vi.mocked(queryOne).mockResolvedValueOnce({ ...ROW, state: 'running' });
+    const before = await updateTaskState('task-1', 'running');
+    expect(before?.model).toBeNull();
+    expect(vi.mocked(queryOne).mock.calls.at(-1)?.[1]?.[10]).toBeNull();
+  });
+
   it('decides in the write itself, so nothing can end the task between a read and the write', async () => {
     vi.mocked(queryOne).mockResolvedValueOnce(null);
 

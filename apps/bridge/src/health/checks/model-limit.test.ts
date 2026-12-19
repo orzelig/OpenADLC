@@ -1,7 +1,7 @@
 import type { HealthRow } from '@openadlc/db';
 import type { Bot, ModelAccount } from '@openadlc/shared';
 import { describe, expect, it, vi } from 'vitest';
-import { checkDue, limitFailure, limitRowOf, modelLimitCheck, resetInWords, type ModelLimitReader } from './model-limit.js';
+import { checkDue, limitFailure, limitRowOf, modelLimitCheck, resetInWords, withStandIn, type ModelLimitReader } from './model-limit.js';
 
 /**
  * The check that clears a model account's usage-limit hold: only a passing
@@ -187,13 +187,17 @@ describe('a model family’s hold', () => {
     };
   }
 
-  function familyReader(rows: HealthRow[], options: { account?: Partial<ModelAccount>; verify?: { ok: boolean; message: string } } = {}) {
+  function familyReader(
+    rows: HealthRow[],
+    options: { account?: Partial<ModelAccount>; verify?: { ok: boolean; message: string }; fallbacks?: Record<string, string> } = {},
+  ) {
     const verify = vi.fn(async (_account: ModelAccount, _family?: string) => options.verify ?? { ok: false, message: FABLE_TEXT });
     const subject: ModelLimitReader = {
       rows: async () => rows,
       accounts: async () => [{ ...MAX, ...options.account }],
       crew: async () => [FABLE_SEAT, OPUS_SEAT],
       verify,
+      fallbacks: async () => options.fallbacks ?? {},
     };
     return { subject, verify };
   }
@@ -245,7 +249,7 @@ describe('a model family’s hold', () => {
 
   it('is forgotten once no seat on the account thinks with the family', async () => {
     const verify = vi.fn(async () => ({ ok: true, message: 'ok' }));
-    const results = await modelLimitCheck({ rows: async () => [familyRow()], accounts: async () => [MAX], crew: async () => [OPUS_SEAT], verify }).run(
+    const results = await modelLimitCheck({ rows: async () => [familyRow()], accounts: async () => [MAX], crew: async () => [OPUS_SEAT], verify, fallbacks: async () => ({}) }).run(
       at('2026-11-25T14:16:00.000Z'),
     );
     expect(results).toEqual([]);
@@ -262,5 +266,45 @@ describe('a model family’s hold', () => {
     expect(limitRowOf(rows, 'acct-1', 'opus')).toBeUndefined();
     expect(limitRowOf(rows, 'acct-1')).toBeUndefined();
     expect(limitRowOf(rows, 'acct-2', 'fable')?.id).toBe('model-limit:acct-2');
+  });
+
+  /** Its seats start on the install's fallback family meanwhile (docs/adr/0116). */
+  describe('while its seats stand in on a fallback family', () => {
+    const NOT_DUE = at('2026-11-25T14:05:00.000Z');
+    const opusRow = (state: string): HealthRow => ({ ...row({}), id: 'model-limit:acct-1:opus', subject: 'acct-1:opus', state: state as HealthRow['state'] });
+
+    it('says which seats run on the fallback, and is a warning rather than blocking, still failing', async () => {
+      const { subject } = familyReader([familyRow()], { fallbacks: { fable: 'opus' } });
+      const results = await modelLimitCheck(subject).run(NOT_DUE);
+      expect(results).toHaveLength(1);
+      const card = results[0] as Extract<(typeof results)[number], { ok: false }>;
+      expect(card.ok).toBe(false);
+      expect(card.severity).toBe('warning');
+      expect(card.detail).toMatch(/; openadlc-atlas-janedoe runs on Opus meanwhile\.$/);
+    });
+
+    it('is blocking with no fallback set, or while the fallback is held too', async () => {
+      const none = await modelLimitCheck(familyReader([familyRow()]).subject).run(NOT_DUE);
+      expect(none[0]).toMatchObject({ ok: false, severity: 'blocking' });
+      expect((none[0] as { detail: string }).detail).not.toMatch(/meanwhile/);
+
+      const both = await modelLimitCheck(familyReader([familyRow(), opusRow('failing')], { fallbacks: { fable: 'opus' } }).subject).run(NOT_DUE);
+      expect(both.find((one) => one.subject === 'acct-1:fable')).toMatchObject({ ok: false, severity: 'blocking' });
+    });
+
+    it('says it on a card raised again by the family’s check too', async () => {
+      const { subject } = familyReader([familyRow()], { fallbacks: { fable: 'opus' } });
+      const results = await modelLimitCheck(subject).run(at('2026-11-25T14:16:00.000Z'));
+      expect(results[0]).toMatchObject({ ok: false, severity: 'warning', detail: expect.stringMatching(/runs on Opus meanwhile\.$/) });
+    });
+
+    it('is said once, however many times the card is said again, and taken back out', () => {
+      const card = limitFailure(MAX, [FABLE_SEAT], { kind: 'spend', words: FABLE_TEXT, resetsAt: null, url: null, family: 'fable' }, { since: SINCE, lastCheckedAt: SINCE });
+      const once = withStandIn(card, [FABLE_SEAT], 'opus');
+      const twice = withStandIn(once, [FABLE_SEAT, { name: 'system-engineer' }], 'opus');
+      expect(twice.detail?.match(/meanwhile/g)).toHaveLength(1);
+      expect(twice.detail).toMatch(/; openadlc-atlas-janedoe and system-engineer run on Opus meanwhile\.$/);
+      expect(withStandIn(twice, [FABLE_SEAT], null)).toMatchObject({ severity: 'blocking', detail: card.detail });
+    });
   });
 });

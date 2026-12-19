@@ -2459,6 +2459,8 @@ describe('the pause, where it is not the pause’s own route', () => {
       ['reviewSeatsOff', '/v1/review-seats/<seat>'],
       ['heldItems', '/v1/items/<subject>/resume'],
       ['unownedIssues', '/v1/repos/<repo>/unowned/intake'],
+      // A held family's fallback skips the check each account can call it (docs/adr/0116).
+      ['modelFallbacks', 'PUT /v1/model-fallbacks'],
     ] as const) {
       const response = await fetch(`${bridgeUrl}/v1/install`, {
         method: 'PATCH',

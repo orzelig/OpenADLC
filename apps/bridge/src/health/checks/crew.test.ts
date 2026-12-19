@@ -157,6 +157,34 @@ describe('a seat whose model family is at its usage limit', () => {
   });
 });
 
+/** A held family's seats start on the install's fallback family instead (docs/adr/0116). */
+describe('a seat whose held family has a fallback', () => {
+  const fableHeld = failing('model-limit:acct-1:fable', 'Fable is at its spend limit.');
+  const ON_FABLE = { ...SEAT, modelAccountId: 'acct-1', model: 'newest:fable' };
+
+  it('is held as before with no fallback set', () => {
+    expect(blockersOf([fableHeld], ON_FABLE, 'openadlc').map((blocker) => blocker.row)).toEqual(['model-limit:acct-1:fable']);
+    expect(blockersOf([fableHeld], ON_FABLE, 'openadlc', { fallbacks: {} }).map((blocker) => blocker.row)).toEqual(['model-limit:acct-1:fable']);
+  });
+
+  it('is not blocked while its fallback is clear: it starts on that', () => {
+    expect(blockersOf([fableHeld], ON_FABLE, 'openadlc', { fallbacks: { fable: 'opus' } })).toEqual([]);
+    expect(blockersOf([fableHeld], ON_FABLE, 'openadlc', { scripted: true, fallbacks: { fable: 'opus' } })).toEqual([]);
+  });
+
+  it('is held on its own family when the fallback is held too, and no third family is tried', () => {
+    const rows = [fableHeld, failing('model-limit:acct-1:opus')];
+    expect(blockersOf(rows, ON_FABLE, 'openadlc', { fallbacks: { fable: 'opus', opus: 'sonnet' } }).map((blocker) => blocker.row)).toEqual([
+      'model-limit:acct-1:fable',
+    ]);
+  });
+
+  it('is held when the whole account is, whatever the fallback', () => {
+    const rows = [fableHeld, failing('model-limit:acct-1')];
+    expect(blockersOf(rows, ON_FABLE, 'openadlc', { fallbacks: { fable: 'opus' } }).map((blocker) => blocker.row)).toEqual(['model-limit:acct-1']);
+  });
+});
+
 describe('a gate that waits on seats that cannot work', () => {
   const blocked = new Map([
     ['openadlc-cipher-janedoe', blockersOf([failing('bot-sign-in:bot-security')], SEAT, 'openadlc')],

@@ -214,6 +214,62 @@ describe('starting a task on the resolved model', () => {
   });
 });
 
+describe('a seat standing in on its fallback family (docs/adr/0116)', () => {
+  const OPUS = { model: 'claude-opus-5-5', modelAlias: 'newest:opus', account: { id: ACCOUNT, provider: 'anthropic' as const, kind: 'key' as const } };
+
+  it('resolves the fallback on the seat’s account, mints the session on it, records it on the task, and answers with it', async () => {
+    const seat = crew({ name: 'atlas', model: 'newest:fable' });
+    vi.mocked(bots.getBotByName).mockResolvedValue(seat);
+    const mint = vi.spyOn(SessionEnvMinter.prototype, 'mint').mockResolvedValue({ env: {}, cleanup: async () => undefined });
+    const choose = vi.fn(async () => OPUS);
+    const runner = new TaskRunner(config(), driver(), null, choose);
+
+    const started = await runner.start({ ...START, standIn: { family: 'fable', fallback: 'opus' } });
+
+    expect(choose).toHaveBeenCalledWith(seat, { standIn: { family: 'fable', fallback: 'opus' } });
+    // The session — and so the ledger, which records what it reports — runs on Opus.
+    expect(mint).toHaveBeenCalledWith(expect.objectContaining({ model: 'claude-opus-5-5', modelAlias: 'newest:opus' }));
+    expect(tasks.updateTaskState).toHaveBeenCalledWith('task-1', 'running', expect.objectContaining({ model: 'claude-opus-5-5' }));
+    expect(started.model).toBe('claude-opus-5-5');
+    // The seat's own choice is read, never written.
+    expect(seat.model).toBe('newest:fable');
+    mint.mockRestore();
+  });
+
+  it('starts on the seat’s own model with no stand-in, and records that', async () => {
+    vi.mocked(bots.getBotByName).mockResolvedValue(crew({ model: 'newest:fable' }));
+    const mint = vi.spyOn(SessionEnvMinter.prototype, 'mint').mockResolvedValue({ env: {}, cleanup: async () => undefined });
+    const choose = vi.fn(async () => ({ model: 'claude-fable-5-2', modelAlias: 'newest:fable', account: null }));
+    const runner = new TaskRunner(config(), driver(), null, choose);
+
+    await runner.start(START);
+
+    expect(choose).toHaveBeenCalledWith(expect.anything(), { standIn: null });
+    expect(tasks.updateTaskState).toHaveBeenCalledWith('task-1', 'running', expect.objectContaining({ model: 'claude-fable-5-2' }));
+    mint.mockRestore();
+  });
+
+  it('resolves a resume by the route the bridge sends with it, before the old session is taken down', async () => {
+    vi.mocked(bots.getBotByName).mockResolvedValue(crew({ model: 'newest:fable' }));
+    vi.mocked(bots.getBotById).mockResolvedValue(crew({ model: 'newest:fable' }));
+    vi.mocked(tasks.getTask).mockResolvedValue({ id: 'task-1', botId: 'bot-1', repoId: null, kind: 'implement', subjectRef: 'openadlc#155', branch: null, skill: 'implement', costCapUsd: 15 } as never);
+    const mint = vi.spyOn(SessionEnvMinter.prototype, 'mint').mockResolvedValue({ env: {}, cleanup: async () => undefined });
+    const choose = vi.fn(async (_bot: Bot, choice?: { standIn?: unknown }) =>
+      choice?.standIn ? OPUS : { model: 'claude-fable-5-2', modelAlias: 'newest:fable', account: null },
+    );
+    const runner = new TaskRunner(config(), driver(), null, choose);
+    await runner.start(START);
+
+    const resumed = await runner.resume('task-1', [], undefined, undefined, undefined, undefined, { family: 'fable', fallback: 'opus' });
+
+    expect(resumed.model).toBe('claude-opus-5-5');
+    // Resolved once by the resume and carried into its start, not asked again.
+    expect(choose).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(tasks.updateTaskState).mock.calls.at(-1)?.[2]).toEqual(expect.objectContaining({ model: 'claude-opus-5-5' }));
+    mint.mockRestore();
+  });
+});
+
 describe('a task for a bot there is no row for', () => {
   it('says what to do, not only that the bot is unknown', async () => {
     vi.mocked(bots.getBotByName).mockResolvedValue(null as never);

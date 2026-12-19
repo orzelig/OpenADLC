@@ -306,6 +306,10 @@ export const ROUTE_ROLES: Readonly<Record<string, Role>> = {
   'POST /v1/model-accounts/:id/remove': 'admin',
   'POST /v1/model-accounts/:id/login': 'admin',
   'POST /v1/model-accounts/:id/verify': 'admin',
+  // Which family a held family's seats run on meanwhile (`model-accounts.ts`):
+  // the install's setting, read and set beside the accounts it is checked against.
+  'GET /v1/model-fallbacks': 'admin',
+  'PUT /v1/model-fallbacks': 'admin',
   'POST /v1/github/accounts/assign': 'admin',
   'POST /v1/github/accounts/connect': 'admin',
   'POST /v1/github/accounts/disconnect': 'admin',
