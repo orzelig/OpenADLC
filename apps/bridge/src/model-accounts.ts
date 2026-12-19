@@ -666,8 +666,7 @@ export async function saveModelFallbacks(input: { fallbacks: unknown; actor: str
 }
 
 export function registerModelAccountRoutes(router: Router, deps: ModelAccountDeps = defaultModelAccountDeps()): void {
-  // A held family's fallback (docs/adr/0116); an admin's, as every route not
-  // listed in roles.ts is.
+  // A held family's fallback (docs/adr/0116); an admin's (roles.ts).
   router.get('/v1/model-fallbacks', async () => readModelFallbacks(deps));
   router.add('PUT', '/v1/model-fallbacks', async ({ body, identity }) => {
     const input = await body<{ fallbacks?: unknown }>();

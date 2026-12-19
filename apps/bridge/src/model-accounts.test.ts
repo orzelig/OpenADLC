@@ -872,7 +872,8 @@ describe('the held-family fallbacks', () => {
     const secrets = memory();
     void secrets.set(modelAccountRef(MAX_ID), 'sk-ant-max');
     const used = deps({ listModels: vi.fn(options.listed ?? (async () => ALL)), accounts: { get: vi.fn(async (id: string) => (id === MAX_ID ? MAX : null)) } }, secrets);
-    return { used: { ...used, fallbackStore: store } as ModelAccountDeps & { recordAudit: ReturnType<typeof vi.fn> }, store };
+    const withStore: ModelAccountDeps = { ...used, fallbackStore: store };
+    return { used: withStore, store };
   }
 
   it('saves a fallback each account in use can call, and audits who set it with the old and new maps', async () => {

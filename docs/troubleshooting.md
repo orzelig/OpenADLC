@@ -883,6 +883,19 @@ limit" (ADR 0115).
   Seats on the account's other models keep working. A message that names no
   family, or two, holds the whole account. So does one whose task ran on a
   seat outside the family it names.
+- **A family with a fallback does not wait.** When the install names a
+  fallback for the held family (`PUT /v1/model-fallbacks`,
+  [configuration](configuration.md#a-held-model-familys-fallback)) and the
+  fallback family is clear on the account, the family's seats start on the
+  fallback's newest model. Their assignment does not change. The card is a
+  warning and says so: "Fable is at its spend limit until 23 Dec 11:00 UTC;
+  system-engineer runs on Opus meanwhile". Work held before the fallback was
+  set starts on the next sweep. When the fallback is held too, the seats wait;
+  a third family is never tried. A task standing in that runs into the
+  fallback's limit holds the fallback's family, not the whole account. A task
+  that fails with `ModelUnavailable` naming the fallback means the account no
+  longer lists that family: set another fallback, or clear it with `{}`
+  (ADR 0116).
 - **Other accounts go on.** Seats that think with another account keep
   working.
 - **One card per account, or per family on it.** However many tasks run into
