@@ -211,8 +211,10 @@ export function modelLimitCheck(reader: ModelLimitReader): HealthCheck {
       const [accounts, crew] = await Promise.all([reader.accounts(), reader.crew()]);
       // Read only when a family is held: a whole account has no fallback.
       const anyFamily = failing.some((row) => typeof (row.facts as Partial<LimitFacts>).family === 'string');
-      const fallbacks = anyFamily
-        ? await (reader.fallbacks ? reader.fallbacks() : settings.getSetting(MODEL_FALLBACKS_KEY).then(parseModelFallbacks)).catch(() => ({}))
+      // A read that fails, however it fails, is no fallback: the card is
+      // said as ADR 0115 says it, and the family's check still runs.
+      const fallbacks: Record<string, string> = anyFamily
+        ? await (async () => (reader.fallbacks ? reader.fallbacks() : parseModelFallbacks(await settings.getSetting(MODEL_FALLBACKS_KEY))))().catch(() => ({}))
         : {};
       const isFailing = failingRows(all);
       const results: CheckResult[] = [];

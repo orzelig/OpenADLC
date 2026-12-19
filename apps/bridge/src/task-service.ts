@@ -657,8 +657,13 @@ export class TaskService {
   discoverContext: (subjectRef: string) => Promise<ContextDocument[]> = async (subjectRef) => (await import('./discover.js')).discoverContext(subjectRef);
 
   /** The install's held-family fallbacks (docs/adr/0116); none when the setting cannot be read. Replaced in tests. */
-  modelFallbacks: () => Promise<Record<string, string>> = async () =>
-    parseModelFallbacks(await settings.getSetting(MODEL_FALLBACKS_KEY).catch(() => null));
+  modelFallbacks: () => Promise<Record<string, string>> = async () => {
+    try {
+      return parseModelFallbacks(await settings.getSetting(MODEL_FALLBACKS_KEY));
+    } catch {
+      return {};
+    }
+  };
 
   /**
    * Whether a seat's next session stands in on its fallback family, decided
