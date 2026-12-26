@@ -18,15 +18,15 @@
     "@openadlc/engines": "workspace:*",
     "@openadlc/github": "workspace:*",
     "@openadlc/shared": "workspace:*",
-    "ws": "^8.18.0",
-    "node-pty": "^1.0.0"
+    "ws": "^8.23.4",
+    "node-pty": "^1.1.0"
   },
   "devDependencies": {
-    "@types/node": "^22.10.2",
-    "@types/ws": "^8.5.13",
+    "@types/node": "^22.20.8",
+    "@types/ws": "^8.18.2",
     "esbuild": "^0.28.2",
-    "tsx": "^4.19.2",
-    "typescript": "^5.7.2",
-    "vitest": "^4.1.11"
+    "tsx": "^4.23.16",
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.12"
   }
 }
