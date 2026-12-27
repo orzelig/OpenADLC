@@ -48,6 +48,8 @@ export interface SelfUpdateRunView {
   startedAt: string;
   pid: number | null;
   waitingFor: LiveTask[];
+  /** The releases building or publishing that the restart waits for first, in words. */
+  waitingForReleases?: string[];
 }
 
 export interface SelfUpdateLast {
@@ -163,6 +165,12 @@ function tasksInWords(tasks: readonly LiveTask[]): string {
 /** The run in flight, or how the last one ended, in one sentence, and how loudly. */
 export function selfUpdateSentence(view: SelfUpdateView): { text: string; tone: 'good' | 'warn' | 'plain' } {
   const run = view.running;
+  if (run?.phase === 'waiting' && run.waitingForReleases?.length) {
+    return {
+      text: `${run.tag} is ready, and restarts the install once the release of ${run.waitingForReleases.join(', ')} has ended, which a restart would cut off. Tasks go on meanwhile.`,
+      tone: 'plain',
+    };
+  }
   if (run && view.backend === 'cloud') {
     const waiting =
       run.waitingFor.length > 0

@@ -4075,7 +4075,12 @@ A run has three phases.
    database URL, no secret), and checks that the release's CLI starts. A failure at any step
    removes the worktree and the downloads and records the step and why;
    nothing the services run from was touched.
-2. **Wait for the tasks.** No new work starts: leases, requests and intake
+2. **Wait for a release build, then for the tasks.** A release this
+   install is building or publishing (a cut) comes first, since a restart would
+   lose the build: the restart waits until it has ended, however long that is,
+   and tasks go on meanwhile. System names it. The release that first has this
+   wait is itself installed by an older one, which does not wait: start no cut
+   that would still run then. After that, no new work starts: leases, requests and intake
    wait behind the same hold a restore takes, and a review, a fix round or any
    other start is refused as busy, as when its seat is full, and comes back
    the way busy work does, after the restart. A paused task

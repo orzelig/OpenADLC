@@ -84,6 +84,8 @@ interface Fixture {
   pnpmFails: boolean;
   live: { id: string; bot: string; subjectRef: string; kind: string }[];
   engines: boolean;
+  /** The releases in flight; null when they cannot be read. */
+  releaseRuns: string[] | null;
   holds: string[];
   released: number;
   spawned: (readonly string[])[];
@@ -148,6 +150,7 @@ function setUp(): Fixture {
     pnpmFails: false,
     live: [],
     engines: false,
+    releaseRuns: [],
     engineAnswers: true,
     others: [],
     spawnSees: [],
@@ -230,6 +233,10 @@ function updater(f: Fixture): InstanceType<typeof SelfUpdate> {
     engineUpdateRunning: async () => {
       if (!f.engineAnswers) throw new Error('hostd did not answer');
       return f.engines;
+    },
+    releasesInFlight: async () => {
+      if (!f.releaseRuns) throw new Error('the database went away');
+      return f.releaseRuns;
     },
     otherInstalls: () => f.others,
     gate: {
@@ -576,6 +583,50 @@ describe('an update', () => {
     expect(run()?.pid).toBe(4242);
     await new Promise((resolve) => setTimeout(resolve, 30));
     expect(fixture.spawned).toHaveLength(1);
+  });
+
+  it('waits for a release that is building, holding no work until it has ended', async () => {
+    fixture.alive.add(4242);
+    const update = updater(fixture);
+    fixture.releaseRuns = ['my-app at 1a2b3c4'];
+    await update.start({ trigger: 'schedule', actor: 'schedule' });
+    await until(() => run()?.phase === 'waiting');
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(fixture.spawned).toEqual([]);
+    // Hours can pass: the crew works on.
+    expect(update.restartPending()).toBeNull();
+    expect(fixture.holds.length).toBe(fixture.released);
+    expect((await update.view()).running?.waitingForReleases).toEqual(['my-app at 1a2b3c4']);
+    await expect(update.start({ trigger: 'console', actor: 'jane@example.com' })).rejects.toThrow('is waiting for the release of my-app at 1a2b3c4');
+
+    // It ended: work is held, and the tasks are waited for as ever.
+    fixture.live = [{ id: 't1', bot: 'builder', subjectRef: 'openadlc#12', kind: 'build' }];
+    fixture.releaseRuns = [];
+    await until(() => update.restartPending() !== null);
+    await until(() => fixture.holds.length === fixture.released + 1);
+    expect(fixture.spawned).toEqual([]);
+
+    // One started meanwhile lets the hold go again.
+    fixture.releaseRuns = ['my-app at 5d6e7f8'];
+    await until(() => update.restartPending() === null);
+    await until(() => fixture.holds.length === fixture.released);
+
+    fixture.live = [];
+    fixture.releaseRuns = [];
+    await until(() => run()?.phase === 'restarting');
+    expect(fixture.spawned).toHaveLength(1);
+  });
+
+  it('does not restart while it cannot tell whether a release is building', async () => {
+    const update = updater(fixture);
+    fixture.releaseRuns = null;
+    await update.start({ trigger: 'schedule', actor: 'schedule' });
+    await until(() => run()?.phase === 'waiting');
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(fixture.spawned).toEqual([]);
+    expect(update.restartPending()).not.toBeNull();
+    fixture.releaseRuns = [];
+    await until(() => fixture.spawned.length === 1);
   });
 
   it('lets the hold go when the restart refuses before it stops anything', async () => {

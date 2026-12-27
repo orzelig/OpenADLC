@@ -54,7 +54,11 @@ half-changed.
   dispatch gate is held and `TaskService.openNow` refuses every start as busy,
   so event-driven starts that never read the gate wait too. A paused task does
   not count and stays paused. The restart starts after two looks, a poll
-  apart, find no task queued or running and no engine update.
+  apart, find no task queued or running and no engine update. A release
+  building or publishing is waited for before that (added 2026-12-27): hostd
+  holds a build in memory, so a restart lost it, up to 5.5 hours of it on one
+  repository. Nothing is held during that wait, or one build would idle the
+  crew for as long.
 - **Put back before the migration, never after.** A failed fast-forward, swap
   or install is undone (`git reset --keep`, the old output moved back, the old
   lockfile installed) and the install restarted as it was. Once the release's
