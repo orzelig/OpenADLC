@@ -263,6 +263,11 @@ const say = (event) => process.stdout.write(JSON.stringify(event) + '\\n');
 say({ type: 'thread.started', thread_id: 'thread-1' });
 const first = await ask([{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'prompt' }] }]);
 const call = first.find((event) => event.type === 'response.output_item.done').item;
+// Only a call it was really sent is run: a result for anything else would pass a stand-in that never asked.
+if (nested && !(call.type === 'custom_tool_call' && call.name === 'exec' && call.call_id && call.input.includes('tools.exec_command({ cmd: "git --version" })'))) {
+  process.stderr.write('the model asked for no exec call: ' + JSON.stringify(call));
+  process.exit(1);
+}
 say({ type: 'item.started', item: { type: 'command_execution', command: nested ? call.input : JSON.parse(call.arguments).command.join(' ') } });
 const output = mode.endsWith('run') ? 'git version 2.39.5' : ${JSON.stringify(REFUSAL)};
 await ask([call, { type: nested ? 'custom_tool_call_output' : 'function_call_output', call_id: call.call_id, output }]);
