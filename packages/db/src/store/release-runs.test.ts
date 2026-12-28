@@ -14,6 +14,7 @@ import {
   RELEASE_IN_FLIGHT,
   ReleaseAlreadyRunning,
   anyInFlight,
+  inFlight,
   anyRunning,
   builtUnheld,
   finish,
@@ -213,6 +214,9 @@ describe('publishing a built release (#344)', () => {
     vi.mocked(queryOne).mockResolvedValueOnce({ any: true });
     await expect(anyInFlight('repo-1')).resolves.toBe(true);
     expect(vi.mocked(queryOne).mock.calls.at(-1)?.[1]).toEqual(['repo-1', ['running', 'built', 'publishing']]);
+    vi.mocked(query).mockResolvedValueOnce([ROW]);
+    expect((await inFlight()).map((run) => run.runId)).toEqual(['run-1']);
+    expect(vi.mocked(query).mock.calls.at(-1)?.[1]).toEqual([['running', 'built', 'publishing']]);
     expect(RELEASE_IN_FLIGHT).toEqual(['running', 'built', 'publishing']);
   });
 });

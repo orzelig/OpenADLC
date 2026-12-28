@@ -99,6 +99,13 @@ describe('the OpenADLC row', () => {
     expect(selfUpdateSentence({ ...VIEW, running: { ...RUN, phase: 'restarting' } }).text).toMatch(/^Restarting onto v0\.2\.0 now/);
   });
 
+  it('says it waits for a release that is building, and that tasks go on', () => {
+    const waiting = { ...RUN, phase: 'waiting' as const, waitingForReleases: ['my-app at 1a2b3c4'] };
+    expect(selfUpdateSentence({ ...VIEW, running: waiting }).text).toBe(
+      'v0.2.0 is ready, and restarts the install once the release of my-app at 1a2b3c4 has ended, which a restart would cut off. Tasks go on meanwhile.',
+    );
+  });
+
   it('says how the last run ended, a failure loudest', () => {
     const last = { trigger: 'schedule' as const, actor: 'schedule', from: 'a'.repeat(40), to: 'b'.repeat(40), tag: 'v0.2.0', startedAt: 't', finishedAt: '2026-10-25T18:20:00.000Z' };
     expect(selfUpdateSentence({ ...VIEW, last: { ...last, state: 'updated', reason: 'on v0.2.0' } })).toEqual({ text: 'Updated Oct 25, 18:20: aaaaaaa → v0.2.0.', tone: 'good' });

@@ -299,6 +299,12 @@ export async function running(): Promise<ReleaseRun[]> {
   return rows.map(toRun);
 }
 
+/** Every release in flight, in any repository, oldest first: what a restart of the install would cut off. */
+export async function inFlight(): Promise<ReleaseRun[]> {
+  const rows = await query<Row>(`select ${COLUMNS} from ${FROM} where x.state = any($1::text[]) order by x.started_at, x.id`, [[...RELEASE_IN_FLIGHT]]);
+  return rows.map(toRun);
+}
+
 /** Whether a repository has a run `running`. */
 export async function anyRunning(repoId: string): Promise<boolean> {
   const row = await queryOne<{ any: boolean }>(`select exists (select 1 from release_runs where repo_id = $1 and state = 'running') as any`, [repoId]);

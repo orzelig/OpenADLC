@@ -87,7 +87,8 @@ import { timeZoneFrom } from './system-settings.js';
  * 2. **Waiting**, once that worked: no new work starts (the dispatch gate is
  *    held, and `TaskService.openNow` refuses as busy), a paused task stays
  *    paused, and the restart begins only after two looks a poll apart find no
- *    task queued or running and no engine update on hostd.
+ *    task queued or running and no engine update on hostd. A release building
+ *    or publishing is waited for first, with no work held meanwhile.
  * 3. **Restarting**: a detached `openadlc self-update apply`, from the
  *    worktree's new CLI, stops the services, fast-forwards the checkout,
  *    swaps the built output in, installs offline from the store the worktree
@@ -173,7 +174,7 @@ export interface SelfUpdateView {
   /** Whether this install can update itself; `reason` says why not. */
   applicable: boolean;
   reason: string;
-  running: (CloudSelfUpdateRun & { waitingFor: LiveTask[] }) | null;
+  running: (CloudSelfUpdateRun & { waitingFor: LiveTask[]; waitingForReleases: string[] }) | null;
   last: SelfUpdateLast | null;
   attention: SelfUpdateAttention | null;
   /**
@@ -240,6 +241,12 @@ export interface SelfUpdateDeps {
   liveTasks(): Promise<LiveTask[]>;
   /** Whether hostd is updating the engines now; an engine update is not cut off either. */
   engineUpdateRunning(): Promise<boolean>;
+  /**
+   * The releases building or publishing now, each in words ("my-app at
+   * 1a2b3c4"). hostd holds a build in memory, so a restart loses it, hours of
+   * it on a large repository.
+   */
+  releasesInFlight(): Promise<string[]>;
   gate: { hold(reason: string): () => void };
   /**
    * Starts the restart, detached from the bridge, writing to `log`; answers
@@ -374,6 +381,8 @@ export class SelfUpdate {
   private checking: Promise<unknown> | null = null;
   private waitTimer: ReturnType<typeof setTimeout> | null = null;
   private waitingFor: LiveTask[] = [];
+  /** The releases the wait found in flight at its last look; while there are any, it holds no work. */
+  private waitingForReleases: string[] = [];
   private ghChecked: { at: number; problem: string | null } | null = null;
   /** On a cloud install, how it is rolled; null on one that runs from a checkout. */
   private readonly cloud: CloudUpdate | null;
@@ -446,7 +455,9 @@ export class SelfUpdate {
           ? `is checking its images`
           : `is being prepared`
         : run.phase === 'waiting'
-          ? `is waiting for ${this.waitingFor.length === 1 ? '1 task' : `${this.waitingFor.length} tasks`}`
+          ? this.waitingForReleases.length > 0
+            ? `is waiting for the release of ${this.waitingForReleases.join(', ')}`
+            : `is waiting for ${this.waitingFor.length === 1 ? '1 task' : `${this.waitingFor.length} tasks`}`
           : this.cloud
             ? `is rolling the ${step === 'images' || !step ? 'console' : step}`
             : 'is restarting the install';
@@ -456,6 +467,8 @@ export class SelfUpdate {
   /** Why work may not start: a restart is owed. Null otherwise. Read by the dispatch gate's hold and `TaskService.openNow`. */
   restartPending(): string | null {
     if (!this.current || this.current.phase === 'preparing') return null;
+    // A release can build for hours: work goes on until it has ended.
+    if (this.current.phase === 'waiting' && this.waitingForReleases.length > 0) return null;
     return `OpenADLC restarts onto ${this.current.tag} once the running tasks end`;
   }
 
@@ -1008,7 +1021,7 @@ export class SelfUpdate {
       due: scheduled && isDue(now, asSchedule, slot, zone),
       applicable: check.applicable,
       reason: check.reason,
-      running: run ? { ...run, waitingFor: run.phase === 'waiting' ? this.waitingFor : [] } : null,
+      running: run ? { ...run, waitingFor: run.phase === 'waiting' ? this.waitingFor : [], waitingForReleases: run.phase === 'waiting' ? this.waitingForReleases : [] } : null,
       last,
       attention: selfUpdateAttention(last),
       movedTags: this.cloud ? movedTagsSaid(this.cloud.install.repo, [...(candidate?.moved ?? []), ...(run?.cloud?.moved ?? [])]) : [],
@@ -1259,6 +1272,10 @@ export class SelfUpdate {
    * two looks in a row, a poll apart, find nothing queued or running and no
    * engine update. Paused tasks do not count: a question can stay open for
    * days, and one answered meanwhile is resumed by the bridge that comes up.
+   *
+   * A release building or publishing comes first, and holds nothing: a build
+   * can take hours, and the crew works on until it has ended. Only then is new
+   * work held and the tasks waited for.
    */
   private async wait(run: CloudSelfUpdateRun): Promise<void> {
     // Written down before it holds anything: a hold this bridge could not
@@ -1273,16 +1290,32 @@ export class SelfUpdate {
       return;
     }
     this.current = run;
-    this.letGo ??= this.deps.gate.hold(this.restartPending() ?? `OpenADLC restarts onto ${run.tag} once the running tasks end`);
+    const hold = (): void => {
+      this.letGo ??= this.deps.gate.hold(`OpenADLC restarts onto ${run.tag} once the running tasks end`);
+    };
     let empty = 0;
     const look = async (): Promise<void> => {
       this.waitTimer = null;
       if (this.current !== run) return;
+      // Not knowing is not "no release": it holds work, and does not restart.
+      const releases = await this.deps.releasesInFlight().catch(() => null);
+      if (this.current !== run) return;
+      this.waitingForReleases = releases ?? [];
+      if (releases && releases.length > 0) {
+        empty = 0;
+        this.waitingFor = [];
+        this.letGo?.();
+        this.letGo = null;
+        this.waitTimer = setTimeout(() => void look(), this.deps.pollMs ?? 30_000);
+        this.waitTimer.unref?.();
+        return;
+      }
+      hold();
       const live = await this.deps.liveTasks().catch(() => null);
       // hostd not answering is not "no engine update": it may be mid-swap.
       const engines = await this.deps.engineUpdateRunning().catch(() => true);
       this.waitingFor = live ?? this.waitingFor;
-      empty = live && live.length === 0 && !engines ? empty + 1 : 0;
+      empty = releases && live && live.length === 0 && !engines ? empty + 1 : 0;
       if (empty >= 2) {
         await this.restart(run);
         return;
@@ -1379,6 +1412,7 @@ export class SelfUpdate {
       // Whatever the settings did: a run that ended holds no more work.
       this.current = null;
       this.waitingFor = [];
+      this.waitingForReleases = [];
       if (this.waitTimer) clearTimeout(this.waitTimer);
       this.waitTimer = null;
       this.letGo?.();

@@ -419,6 +419,7 @@ class World {
       },
       liveTasks: async () => [...this.live],
       engineUpdateRunning: async () => false,
+      releasesInFlight: async () => [],
       gate: {
         hold: (reason) => {
           this.holds.push(reason);

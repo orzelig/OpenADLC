@@ -1,7 +1,7 @@
 import { heldBySeatPause, registerSeatPauseRoutes, seatPausedReason } from './seat-pause.js';
 import { isConsolePerson, localCallers, registerReviewSeatRoutes } from './review-seat-switch.js';
 import { createServer } from 'node:http';
-import { audit as auditEntry, bots, bridgeGaps, ciUsage, closePool, costs, deployRuns, inFlight, issues as issueStore, leases as leaseStore, people, recordEvent, repos, routines as routineStore, settings, spendingLimits, tasks, threads as threadStore, waitForDatabase } from '@openadlc/db';
+import { audit as auditEntry, bots, bridgeGaps, ciUsage, closePool, costs, deployRuns, inFlight, issues as issueStore, leases as leaseStore, people, recordEvent, releaseRuns as releaseRunStore, repos, routines as routineStore, settings, spendingLimits, tasks, threads as threadStore, waitForDatabase } from '@openadlc/db';
 import { registerPauseRoutes, restorePause } from './pause-work.js';
 import { accountOf, appPrivateKeyRef, appVisibility, ensureAlertsSecret, ensureConsoleSecret, ensureInternalSecret, getSecretStore, installationTokenFor, openadlcHome, redeliverFailedSince } from '@openadlc/github';
 import { sameLogin } from '@openadlc/shared';
@@ -671,6 +671,7 @@ async function main(): Promise<void> {
       return live.map((task) => ({ id: task.id, bot: crew.get(task.botId) ?? task.botId, subjectRef: task.subjectRef, kind: task.kind }));
     },
     engineUpdateRunning: async () => Boolean((await hostd.engineUpdateStatus()).running),
+    releasesInFlight: async () => (await releaseRunStore.inFlight()).map((run) => `${run.repoName} at ${run.sha.slice(0, 7)}`),
     gate: dispatchGate,
     spawnApply: spawnDetached,
     isAlive: (pid) => isRestartProcess(pid),
