@@ -128,6 +128,50 @@ describe('the stand-in model', () => {
     expect(await asked([{ type: 'function', name: 'exec_command' }])).toMatchObject({ name: 'exec_command', arguments: '{"cmd":"git --version"}' });
   });
 
+  /** What codex 0.180.0 sends for gpt-6.2-sol: no `tools`, and an item of the input that holds them in namespaces. */
+  const ADDITIONAL_TOOLS = {
+    type: 'additional_tools',
+    role: 'developer',
+    tools: [
+      { type: 'namespace', name: 'functions', tools: [{ type: 'custom', name: 'exec' }, { type: 'function', name: 'wait' }] },
+      { type: 'namespace', name: 'clock', tools: [{ type: 'function', name: 'sleep' }] },
+    ],
+  };
+
+  it('finds the shell codex offers behind exec in an additional_tools item, and records the result of the script', async () => {
+    const first = events(await post('/v1/responses', { stream: true, input: [ADDITIONAL_TOOLS, { type: 'message', role: 'user' }] }));
+    expect(first.map((event) => event.type)).toEqual(['response.created', 'response.output_item.done', 'response.completed']);
+    expect(first[1]?.item).toMatchObject({
+      type: 'custom_tool_call',
+      name: 'exec',
+      call_id: 'call_openadlc_proof',
+      input: 'text(await tools.exec_command({ cmd: "git --version" }));',
+    });
+
+    const output = [{ type: 'input_text', text: 'Script completed\nOutput:\n' }, { type: 'input_text', text: '{"exit_code":0,"output":"git version 2.39.5\\n"}' }];
+    const second = events(
+      await post('/v1/responses', {
+        stream: true,
+        input: [ADDITIONAL_TOOLS, { type: 'custom_tool_call', call_id: 'call_openadlc_proof' }, { type: 'custom_tool_call_output', call_id: 'call_openadlc_proof', output }],
+      }),
+    );
+    expect(second[1]?.item).toMatchObject({ type: 'message', role: 'assistant' });
+    const record = recorded();
+    expect(record).toMatchObject({ requests: 2, asked: 'exec', offered: ['exec', 'wait', 'clock'] });
+    expect(record.outputs).toHaveLength(1);
+    expect(record.outputs[0]).toContain('git version 2.39.5');
+  });
+
+  it('asks for nothing when no additional tool is the engine’s own shell, and says what was offered', async () => {
+    const tools = [
+      { type: 'namespace', name: 'functions', tools: [{ type: 'function', name: 'wait' }] },
+      { type: 'namespace', name: 'mcp__other', tools: [{ type: 'custom', name: 'exec' }] },
+    ];
+    const answer = events(await post('/v1/responses', { stream: true, input: [{ type: 'additional_tools', tools }] }));
+    expect(answer[1]?.item).toMatchObject({ type: 'message' });
+    expect(recorded()).toMatchObject({ asked: null, offered: ['wait', 'mcp__other'] });
+  });
+
   it('asks claude, over the Messages API, for git --version with Bash, and records the result', async () => {
     const first = events(await post('/v1/messages?beta=true', { stream: true, model: 'claude-opus-5-5', tools: [{ name: 'Bash' }, { name: 'Read' }], messages: [] }));
     expect(first.map((event) => event.type)).toEqual([
@@ -196,7 +240,8 @@ child.on('exit', (code) => { end(); process.exit(code ?? 1); });
  * A codex that does what the real one does with a model: it asks the provider
  * its config home names, runs the command the model asked for — or refuses it,
  * as codex 0.176.0 did — and hands the result back, writing \`exec --json\`'s
- * lines as it goes.
+ * lines as it goes. A mode starting `exec-` offers its tools as codex does for
+ * gpt-6.2-sol: none in `tools`, and `exec` in an `additional_tools` item.
  */
 const FAKE_CODEX = `
 import { appendFileSync, readFileSync } from 'node:fs';
@@ -208,17 +253,24 @@ const mode = readFileSync(join(bin, 'mode'), 'utf8').trim();
 if (mode === 'hang') await new Promise(() => setInterval(() => {}, 1000));
 const config = readFileSync(join(process.env.CODEX_HOME, 'config.toml'), 'utf8');
 const base = /base_url = "([^"]+)"/.exec(config)[1];
+const nested = mode.startsWith('exec-');
+const ADDITIONAL = { type: 'additional_tools', role: 'developer', tools: [{ type: 'namespace', name: 'functions', tools: [{ type: 'custom', name: 'exec' }] }] };
 const ask = async (input) => {
-  const text = await (await fetch(base + '/responses', { method: 'POST', headers: { authorization: 'Bearer ' + process.env.OPENADLC_PROOF_KEY }, body: JSON.stringify({ stream: true, tools: [{ type: 'function', name: 'shell' }], input }) })).text();
+  const text = await (await fetch(base + '/responses', { method: 'POST', headers: { authorization: 'Bearer ' + process.env.OPENADLC_PROOF_KEY }, body: JSON.stringify(nested ? { stream: true, input: [ADDITIONAL, ...input] } : { stream: true, tools: [{ type: 'function', name: 'shell' }], input }) })).text();
   return text.split('\\n').filter((line) => line.startsWith('data: ')).map((line) => JSON.parse(line.slice(6)));
 };
 const say = (event) => process.stdout.write(JSON.stringify(event) + '\\n');
 say({ type: 'thread.started', thread_id: 'thread-1' });
 const first = await ask([{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'prompt' }] }]);
 const call = first.find((event) => event.type === 'response.output_item.done').item;
-say({ type: 'item.started', item: { type: 'command_execution', command: JSON.parse(call.arguments).command.join(' ') } });
-const output = mode === 'run' ? 'git version 2.39.5' : ${JSON.stringify(REFUSAL)};
-await ask([call, { type: 'function_call_output', call_id: call.call_id, output }]);
+// Only a call it was really sent is run: a result for anything else would pass a stand-in that never asked.
+if (nested && !(call.type === 'custom_tool_call' && call.name === 'exec' && call.call_id && call.input.includes('tools.exec_command({ cmd: "git --version" })'))) {
+  process.stderr.write('the model asked for no exec call: ' + JSON.stringify(call));
+  process.exit(1);
+}
+say({ type: 'item.started', item: { type: 'command_execution', command: nested ? call.input : JSON.parse(call.arguments).command.join(' ') } });
+const output = mode.endsWith('run') ? 'git version 2.39.5' : ${JSON.stringify(REFUSAL)};
+await ask([call, { type: nested ? 'custom_tool_call_output' : 'function_call_output', call_id: call.call_id, output }]);
 say({ type: 'item.completed', item: { type: 'agent_message', text: 'Done.' } });
 say({ type: 'turn.completed', usage: { input_tokens: 1, output_tokens: 1 } });
 `;
@@ -320,6 +372,14 @@ describe('the proof, through the adapter and a launcher', () => {
     const removed = logged('docker.log').filter((entry) => (entry.argv as string[]).join(' ') === 'rm -f openadlc-engines-command-codex');
     // Before the run, and after it.
     expect(removed.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('passes and fails the same way an engine that offers its shell behind exec, as codex does for gpt-6.2-sol', async () => {
+    writeFileSync(join(bin, 'mode'), 'exec-run');
+    expect(await prove()).toEqual({ state: 'passed', detail: 'codex 0.176.0 ran git --version through its own approval: git version 2.39.5' });
+
+    writeFileSync(join(bin, 'mode'), 'exec-refuse');
+    expect(await prove()).toEqual({ state: 'failed', detail: `codex 0.176.0 did not run git --version: ${REFUSAL}` });
   });
 
   it('fails an engine that does not finish in time, and removes its container', async () => {

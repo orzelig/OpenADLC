@@ -81,6 +81,11 @@ const ADAPTER_ENV: Record<'claude' | 'codex', readonly string[]> = {
  * API (claude, through `ANTHROPIC_BASE_URL`), streamed or not. To a request
  * offering a shell tool it answers with one call of it for `git --version`;
  * to one carrying that call's result it records the result and ends the turn.
+ * Codex offers its shell in one of two shapes, by the model it runs: a tool of
+ * its own in the request's `tools`, or, for gpt-6.2-sol, behind a JavaScript
+ * tool named `exec` in an `additional_tools` item of the input. Reading only
+ * the first refused every update of a crew whose first codex seat ran that
+ * model, though its commands worked.
  * A request offering no tool — a title or a summary the CLI asks for on the
  * side — gets a one-word answer. `record.json` holds what it saw.
  */
@@ -117,6 +122,23 @@ function json(res, status, body) {
 }
 
 // OpenAI Responses: codex.
+//
+// The tools a request offers, from both places codex puts them: the request's
+// own "tools", and, for a model such as gpt-6.2-sol, an "additional_tools" item
+// of the input. There they come inside namespaces: "functions" is the engine's
+// own, and its tools count under their bare names; any other keeps its name.
+function offeredTools(body, input) {
+  const lists = [body.tools, ...input.filter((item) => item && item.type === 'additional_tools').map((item) => item.tools)];
+  return lists
+    .flatMap((list) => (Array.isArray(list) ? list : []))
+    .flatMap((tool) => (tool && tool.type === 'namespace' && tool.name === 'functions' && Array.isArray(tool.tools) ? tool.tools : [tool]));
+}
+
+// What the "exec" tool is asked to run: JavaScript, whose shell is
+// tools.exec_command. Its result is handed back whole, and nothing is caught, so
+// a refused command comes back as the script's failure.
+const EXEC_SCRIPT = 'text(await tools.exec_command({ cmd: ' + JSON.stringify(COMMAND) + ' }));';
+
 function responsesCall(tools) {
   const named = (name) => tools.some((tool) => tool && (tool.name === name || tool.type === name));
   const call = (name, args) => ({ type: 'function_call', id: 'fc_openadlc_proof', call_id: CALL_ID, name, arguments: JSON.stringify(args) });
@@ -125,6 +147,9 @@ function responsesCall(tools) {
   if (named('shell')) return call('shell', { command: ['git', '--version'] });
   if (tools.some((tool) => tool && tool.type === 'local_shell')) {
     return { type: 'local_shell_call', id: 'lsh_openadlc_proof', call_id: CALL_ID, status: 'completed', action: { type: 'exec', command: ['git', '--version'] } };
+  }
+  if (tools.some((tool) => tool && tool.type === 'custom' && tool.name === 'exec')) {
+    return { type: 'custom_tool_call', id: 'ctc_openadlc_proof', call_id: CALL_ID, status: 'completed', name: 'exec', input: EXEC_SCRIPT };
   }
   return null;
 }
@@ -140,7 +165,7 @@ function responses(body, res) {
     seen.add(key);
     record.outputs.push(text(item.output));
   }
-  const tools = Array.isArray(body.tools) ? body.tools : [];
+  const tools = offeredTools(body, input);
   if (tools.length > 0) record.offered = tools.map((tool) => (tool && (tool.name || tool.type)) || '?');
   const call = !answered && tools.length > 0 && asks < MAX_ASKS ? responsesCall(tools) : null;
   if (call) {
