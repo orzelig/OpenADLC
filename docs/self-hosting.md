@@ -2988,7 +2988,8 @@ What a run does, on hostd:
      engine's own command approval.
    - The model is a stand-in that runs inside the same container. It asks for
      the command with the shell tool the engine offers, and records what comes
-     back.
+     back. Codex offers that tool in a different place of its request for some
+     models, such as `gpt-6.2-sol`, and the stand-in reads both.
    - The container has no network and no credential, and no model is called.
    - The check passes only when the result says `git version`.
    - An engine that refuses the command fails the candidate, with the engine,

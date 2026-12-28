@@ -42,6 +42,14 @@ The proof is in `apps/hostd/src/engine-proof.ts`.
   - Each engine is pointed at it by its config home or its environment, never
     by a flag: a provider in a fresh `CODEX_HOME` for codex, and
     `ANTHROPIC_BASE_URL` for claude.
+  - Codex offers its shell in one of two shapes, by the model of the seat.
+    Most models get a shell tool in the request's `tools`. `gpt-6.2-sol` gets
+    no `tools`: an `additional_tools` item of the input holds namespaces, and
+    `functions` has a JavaScript tool named `exec`, whose script reaches the
+    shell as `tools.exec_command`. The stand-in reads both. Until it did
+    (added 2026-12-27), it refused every candidate of a crew whose first codex
+    seat ran that model, on codex 0.173.0 to 0.180.0, though its reviews
+    worked.
   - The container runs with `--network none` and a placeholder key. No
     credential is presented, and no model is called.
 - **The container gets only the run's environment.** The launcher forwards
@@ -86,7 +94,7 @@ The proof is in `apps/hostd/src/engine-proof.ts`.
 
 - An engine changes its wire format or its shell tool's name beyond what the
   stand-in speaks (`shell`, `shell_command`, `exec_command`, `local_shell`,
-  `Bash`). The proof then fails every candidate, and names the tools the
+  `exec` with `tools.exec_command`, `Bash`). The proof then fails every candidate, and names the tools the
   engine offered.
 - Grok Build gains a measured way to be pointed at a stand-in. Its check
   should then run like the others.
