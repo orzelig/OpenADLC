@@ -18,13 +18,13 @@
     "@openadlc/db": "workspace:*",
     "@openadlc/github": "workspace:*",
     "@openadlc/shared": "workspace:*",
-    "pg": "^8.13.1"
+    "pg": "^8.23.1"
   },
   "devDependencies": {
-    "@types/node": "^22.10.2",
-    "tsx": "^4.19.2",
-    "typescript": "^5.7.2",
-    "vitest": "^4.1.11",
-    "@types/pg": "^8.11.10"
+    "@types/node": "^22.20.8",
+    "tsx": "^4.23.16",
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.12",
+    "@types/pg": "^8.23.1"
   }
 }

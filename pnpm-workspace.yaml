@@ -21,7 +21,6 @@ trustPolicy: no-downgrade
 # Releases on an older line, published without the provenance the newer line
 # has. Named by exact version, so a later one is checked again.
 trustPolicyExclude:
-  - tailwind-merge@2.6.1
   - undici-types@6.21.0
 blockExoticSubdeps: true
 
